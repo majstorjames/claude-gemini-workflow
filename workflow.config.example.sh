@@ -25,6 +25,29 @@ REVIEW_MODE="block"
 # "warn"  = always print the review but never block the plan.
 PLAN_REVIEW_MODE="block"
 
+# Extra paths to withhold from the reviewed diff, on top of the hook's built-in
+# defaults (lockfiles, node_modules, .next, apps/*/migrations). Generated and
+# vendored files cannot be meaningfully reviewed, and a multi-minute review of a
+# 300KB lockfile is how `--no-verify` becomes a habit.
+# Entries are git pathspec globs, one per line, no `:(exclude,glob)` prefix:
+#   REVIEW_EXCLUDE_EXTRA=(
+#     'src/generated/**'
+#     '**/*.snap'
+#     '**/openapi.json'
+#   )
+# Withheld files are still committed; the reviewer is told what was withheld and
+# why, so it does not read the gap as an omission.
+# CAUTION: never exclude hand written schema migrations. They carry constraints
+# and invariants that application code depends on and cannot restate, so they are
+# among the most valuable files a reviewer can see. Anchor generated-migration
+# patterns to the directory the generator owns.
+REVIEW_EXCLUDE_EXTRA=()
+
+# Replaces the built-in exclusion defaults outright, rather than adding to them.
+# Leave unset unless you specifically want the defaults gone; REVIEW_EXCLUDE_EXTRA
+# is the usual knob. An empty array here means "review everything".
+# REVIEW_EXCLUDE=()
+
 # Gemini refuses to run in an "untrusted" folder in headless/automated mode —
 # exactly how the pre-commit hook calls it — which makes the review silently
 # no-op. This file is sourced by the hook, so exporting the trust flag here makes

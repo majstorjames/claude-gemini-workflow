@@ -25,10 +25,74 @@ CONF="$ROOT/.claude-gemini-workflow.conf"
 SCRATCH="$ROOT/.git/claude-gemini-workflow"
 mkdir -p "$SCRATCH"
 DIFF_FILE="$SCRATCH/staged.diff"
-git diff --cached --diff-filter=ACMR > "$DIFF_FILE"
+WITHHELD_FILE="$SCRATCH/withheld.txt"
 
-# Nothing substantive staged -> allow.
-[ -s "$DIFF_FILE" ] || exit 0
+# Generated and vendored files are withheld from the review. No reviewer can
+# meaningfully assess a 300KB lockfile, and paying a multi-minute review for one
+# on every dependency bump is how `--no-verify` becomes a habit.
+#
+# Patterns are git pathspec globs WITHOUT the `:(exclude,glob)` prefix, which is
+# added below. A project can extend or replace this list from the config file;
+# see REVIEW_EXCLUDE_EXTRA / REVIEW_EXCLUDE in workflow.config.example.sh.
+#
+# On `apps/*/migrations/**`: framework-generated migrations (Payload, Prisma and
+# similar scaffold them into the app directory) are noise. Do NOT generalize this
+# to `**/migrations/**`. Hand written schema migrations are among the most
+# important files a reviewer can see: they carry the constraints, triggers and
+# invariants that application code depends on and cannot restate. Excluding them
+# would blind the gate to exactly the changes that most need a second pair of
+# eyes. Keep generated-migration patterns anchored to the directory the
+# generator owns.
+REVIEW_EXCLUDE_DEFAULT=(
+  '**/pnpm-lock.yaml'
+  '**/package-lock.json'
+  '**/yarn.lock'
+  '**/bun.lockb'
+  '**/node_modules/**'
+  '**/.next/**'
+  'apps/*/migrations/**'
+)
+
+# REVIEW_EXCLUDE replaces the defaults; REVIEW_EXCLUDE_EXTRA adds to them.
+# Both are optional, and both come from the config file sourced above.
+#
+# `declare -p` rather than ${REVIEW_EXCLUDE+set} on purpose: bash 3.2, still the
+# system bash on macOS, resolves ${arr+set} against element 0, so an explicitly
+# empty REVIEW_EXCLUDE=() would read as unset and silently get the defaults back.
+# Declared-but-empty has to mean "review everything".
+if declare -p REVIEW_EXCLUDE >/dev/null 2>&1; then
+  REVIEW_PATTERNS=( ${REVIEW_EXCLUDE[@]+"${REVIEW_EXCLUDE[@]}"} )
+else
+  REVIEW_PATTERNS=( "${REVIEW_EXCLUDE_DEFAULT[@]}" )
+fi
+REVIEW_PATTERNS+=( ${REVIEW_EXCLUDE_EXTRA[@]+"${REVIEW_EXCLUDE_EXTRA[@]}"} )
+
+# Guarded expansion throughout: an empty array under `set -u` is an error on
+# bash 3.2, and an empty exclusion list is a legitimate configuration.
+EXCLUDES=()
+for pattern in ${REVIEW_PATTERNS[@]+"${REVIEW_PATTERNS[@]}"}; do
+  EXCLUDES+=( ":(exclude,glob)$pattern" )
+done
+
+git diff --cached --diff-filter=ACMR -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$DIFF_FILE"
+
+# Record what was withheld so the reviewer can be TOLD, rather than silently
+# handed a partial change it may read as an omission by the author.
+comm -23 \
+  <(git diff --cached --name-only --diff-filter=ACMR | sort) \
+  <(git diff --cached --name-only --diff-filter=ACMR -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} | sort) \
+  > "$WITHHELD_FILE" || true
+
+# Nothing substantive staged -> allow. A commit of nothing but generated files
+# (a lockfile bump, a regenerated migration) says so and skips the reviewer
+# entirely rather than sending it an empty diff.
+if [ ! -s "$DIFF_FILE" ]; then
+  if [ -s "$WITHHELD_FILE" ]; then
+    N="$(wc -l < "$WITHHELD_FILE" | tr -d ' ')"
+    echo "[cgw] only generated files staged ($N withheld), nothing to review." >&2
+  fi
+  exit 0
+fi
 
 # --- graceful degradation if the reviewer isn't installed --------------------
 if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
@@ -49,6 +113,14 @@ PROMPT_FILE="$SCRATCH/prompt.txt"
   printf '%s\n' "After the STATUS line, ALWAYS list -- as separate bulleted lines each starting with '- ' -- the specific things you verified in this diff (e.g. files, functions, migrations, behaviors); give 2-5 bullets. This proves you engaged, and applies to APPROVED as much as REJECTED. Never approve without listing what you verified."
   printf '%s\n' "If REJECTED, each bullet should name the problem and end with a concise, actionable, file-anchored fix. Reject only for: correctness regressions introduced by this change, security issues in the changed lines, broken contracts (signatures, callers/callees, schemas) visible in the diff, or changed behavior with no corresponding test -- never for style nitpicks."
   printf '%s\n' ""
+  if [ -s "$WITHHELD_FILE" ]; then
+    printf '%s\n' "=== FILES WITHHELD FROM THE DIFF BELOW ==="
+    printf '%s\n' "The files listed here ARE part of this commit, but their contents were deliberately withheld from the diff because they are generated or vendored rather than hand written: lockfiles, dependency trees, build output, and generated migration files. A reviewer cannot meaningfully assess them and reviewing them wastes the gate's time."
+    printf '%s\n' "Do NOT treat their absence as an omission by the author, do NOT ask to see them, and do NOT reject the change because they are missing. If a hand written change below implies one of them should have changed too, you may say so in a bullet, but judge only the hand written changes."
+    printf '%s\n' ""
+    sed 's/^/  - /' "$WITHHELD_FILE"
+    printf '%s\n' ""
+  fi
   printf '%s\n' "=== PROJECT STANDARDS (GEMINI.md) ==="
   if [ -f "$ROOT/GEMINI.md" ]; then cat "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
   printf '%s\n' ""
@@ -60,10 +132,13 @@ PROMPT_FILE="$SCRATCH/prompt.txt"
 MODEL_ARGS=()
 [ -n "$REVIEWER_MODEL" ] && MODEL_ARGS=(-m "$REVIEWER_MODEL")
 
+WITHHELD_NOTE=""
+[ -s "$WITHHELD_FILE" ] && WITHHELD_NOTE=" ($(wc -l < "$WITHHELD_FILE" | tr -d ' ') generated file(s) withheld)"
+
 if [ -n "$REVIEWER_MODEL" ]; then
-  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD ($REVIEWER_MODEL)..." >&2
+  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD ($REVIEWER_MODEL)...$WITHHELD_NOTE" >&2
 else
-  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD (CLI default model)..." >&2
+  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD (CLI default model)...$WITHHELD_NOTE" >&2
 fi
 
 # --- output helpers ----------------------------------------------------------
