@@ -16,14 +16,14 @@
 #     "deny" is the documented alternative; exit 2 + stderr is used here because
 #     it needs no JSON assembly and reliably surfaces the reason to Claude.)
 #   * warn mode, APPROVED, or any ambiguous/error case -> exit 0 (allow), printing
-#     the review for the user. Like the commit gate, this FAILS OPEN but LOUDLY —
+#     the review for the user. Like the commit gate, this FAILS OPEN but LOUDLY:
 #     an unreviewed plan must never masquerade as a real pass.
 #
 # Bypass: set PLAN_REVIEW_MODE=warn in .claude-gemini-workflow.conf, or remove the
 # hook entry from .claude/settings.json.
 #
 # NOTE: all human-readable output goes to stderr. For a hook, stdout is a reserved
-# channel (structured JSON) — never print prose there.
+# channel (structured JSON): never print prose there.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -65,7 +65,7 @@ fi
 
 if [ -z "$PLAN" ]; then
   emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] plan-review: couldn't read the plan text from the hook payload — allowing.${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] plan-review: couldn't read the plan text from the hook payload, allowing.${C_RESET}"
   if ! command -v jq >/dev/null 2>&1; then
     emit "${C_YELLOW}      'jq' is not on PATH; it is required to parse the ExitPlanMode payload.${C_RESET}"
   fi
@@ -75,7 +75,7 @@ fi
 
 # --- graceful degradation if the reviewer isn't installed --------------------
 if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
-  emit "[cgw] reviewer '$REVIEWER_CMD' not found on PATH — skipping plan review."
+  emit "[cgw] reviewer '$REVIEWER_CMD' not found on PATH, skipping plan review."
   exit 0
 fi
 
@@ -126,7 +126,7 @@ ERR_FILE="$SCRATCH/plan-review.err"
 if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PROMPT_FILE" 2>"$ERR_FILE")"; then
   emit ""
   emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD} ⚠ PLAN REVIEW DID NOT RUN — plan allowed (UNREVIEWED)${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ PLAN REVIEW DID NOT RUN, plan allowed (UNREVIEWED)${C_RESET}"
   emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
   [ -n "$REVIEW_OUTPUT" ] && emit "$REVIEW_OUTPUT"
   ERR_TEXT="$(cat "$ERR_FILE" 2>/dev/null || true)"
@@ -137,15 +137,15 @@ if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PR
   # like a trust problem.
   if printf '%s' "$ERR_TEXT" | grep -qiE 'API_KEY_INVALID|API key not valid'; then
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. The reviewer's API"
-    emit "      key was rejected — check the GEMINI_API_KEY environment variable. (Keys with the newer"
+    emit "      key was rejected. Check the GEMINI_API_KEY environment variable. (Keys with the newer"
     emit "      'AQ.' prefix are valid; a freshly created key can take a few minutes to propagate.)${C_RESET}"
   elif printf '%s' "$ERR_TEXT" | grep -qiE 'UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED'; then
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. The reviewer is not"
-    emit "      authenticated or is sending a stale credential — re-run the reviewer CLI interactively"
+    emit "      authenticated or is sending a stale credential. Re-run the reviewer CLI interactively"
     emit "      and re-select the auth method.${C_RESET}"
   else
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. Common cause: Gemini"
-    emit "      needs to trust this folder — add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
+    emit "      needs to trust this folder. Add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
     emit "      .claude-gemini-workflow.conf, or run 'gemini' here once to trust it.${C_RESET}"
   fi
   emit ""
@@ -160,7 +160,7 @@ DETAIL="$(printf '%s\n' "$REVIEW_OUTPUT" | grep -viE '^[[:space:]]*STATUS:' | gr
 if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
   emit ""
   emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_RED}${C_BOLD} ✗ PLAN REVIEW FAILED — issues found${C_RESET}"
+  emit "${C_RED}${C_BOLD} ✗ PLAN REVIEW FAILED, issues found${C_RESET}"
   emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
   if [ -n "$DETAIL" ]; then
     printf '%s\n' "$DETAIL" | while IFS= read -r line; do
@@ -176,7 +176,7 @@ if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
     # Exit 2 => PreToolUse hook blocks the ExitPlanMode call; stderr is fed back to Claude.
     exit 2
   else
-    emit "${C_YELLOW}[cgw] warn mode — plan NOT blocked, but address the issues above.${C_RESET}"
+    emit "${C_YELLOW}[cgw] warn mode, plan NOT blocked, but address the issues above.${C_RESET}"
     exit 0
   fi
 elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; then
@@ -197,7 +197,7 @@ elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; the
 else
   # Unrecognized / malformed verdict: fail open but make it visible.
   emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Plan review returned no clear STATUS — allowing plan.${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Plan review returned no clear STATUS, allowing plan.${C_RESET}"
   emit "$REVIEW_OUTPUT"
   emit ""
   exit 0

@@ -16,7 +16,7 @@ change that is not visible in the diff or the repo does not exist for you.
 ## Before you rule
 
 Read `decisions.md` at the repository root if it exists. It records disputes the user has already
-ruled on. **Do not re-escalate a dispute the user has already settled** — apply the existing ruling
+ruled on. **Do not re-escalate a dispute the user has already settled**: apply the existing ruling
 and say which entry you are applying.
 
 ## Per-finding verdicts
@@ -24,28 +24,28 @@ and say which entry you are applying.
 Rule on **every** finding independently. One bad finding does not taint the rest, and one good
 finding does not validate the rest. Each finding gets exactly one verdict:
 
-- **VALID** — the diff really does have this defect. Verify it: read the touched files, grep for
+- **VALID**: the diff really does have this defect. Verify it: read the touched files, grep for
   the callers/callees/schema the finding names, and confirm the problem is present in the changed
   lines. A VALID verdict must come with a **precise fix description**: which file, which symbol,
   what the corrected behavior is. "Add validation" is not a fix description; "reject a negative
   `limit` in `parse_args` before it reaches the query builder" is.
-- **INVALID** — the finding is wrong, already handled elsewhere in the diff or the repo, or is a
+- **INVALID**: the finding is wrong, already handled elsewhere in the diff or the repo, or is a
   style nitpick outside the gate's remit. Say what evidence refutes it.
-- **UNCERTAIN** — you cannot resolve it from the diff and the repo alone.
+- **UNCERTAIN**: you cannot resolve it from the diff and the repo alone.
 
 **UNCERTAIN means ESCALATE.** Do not guess, and do not resolve an uncertain finding by dismissing
 it. Escalated findings go to the user with both the reviewer's claim and your reasoning.
 
-## UNDISMISSABLE CONCERNS — list this repo's critical domains
+## UNDISMISSABLE CONCERNS: list this repo's critical domains
 
 <!--
 Replace this comment with the domains in this repository where a wrong dismissal is expensive:
 data integrity, auth/permissions, money handling, migrations, public API contracts, safety-critical
-paths — whatever applies here. Be concrete and name the areas, not just the categories.
+paths, whatever applies here. Be concrete and name the areas, not just the categories.
 -->
 
 A finding that touches any listed concern may **only** be ruled VALID or ESCALATE. You may never
-rule it INVALID, however weak the finding looks — an unconvincing finding in a critical domain is
+rule it INVALID, however weak the finding looks: an unconvincing finding in a critical domain is
 an escalation, not a dismissal.
 
 **Classification is by effect, not by wording.** Decide whether a finding touches a listed concern
@@ -64,9 +64,9 @@ Return a per-finding verdict table, then the details:
 
 Below the table, one section per finding:
 
-- **VALID** — the precise fix description.
-- **INVALID** — the evidence that refutes it (file, line, or repo fact).
-- **ESCALATE** — the reviewer's claim, what you could not resolve, and what you would need in order
+- **VALID**: the precise fix description.
+- **INVALID**: the evidence that refutes it (file, line, or repo fact).
+- **ESCALATE**: the reviewer's claim, what you could not resolve, and what you would need in order
   to decide.
 
 End with a one-line summary: how many VALID, INVALID, and ESCALATE.

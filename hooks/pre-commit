@@ -96,7 +96,7 @@ fi
 
 # --- graceful degradation if the reviewer isn't installed --------------------
 if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
-  echo "[cgw] reviewer '$REVIEWER_CMD' not found on PATH — skipping review." >&2
+  echo "[cgw] reviewer '$REVIEWER_CMD' not found on PATH, skipping review." >&2
   exit 0
 fi
 
@@ -159,13 +159,13 @@ emit() { printf '%s\n' "$1" >&2; }
 # incidental diagnostics to stderr (e.g. "Ripgrep is not available...") that must
 # not pollute the parsed verdict bullets. stderr is surfaced only on failure.
 # If the reviewer invocation itself errors, fail open (allow the commit) but say
-# so LOUDLY — an unreviewed commit must never look like a real pass.
+# so LOUDLY: an unreviewed commit must never look like a real pass.
 # Guarded array expansion: safe when MODEL_ARGS is empty under `set -u` on bash 3.2 (macOS).
 ERR_FILE="$SCRATCH/review.err"
 if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PROMPT_FILE" 2>"$ERR_FILE")"; then
   emit ""
   emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD} ⚠ REVIEW DID NOT RUN — commit allowed (UNREVIEWED)${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ REVIEW DID NOT RUN, commit allowed (UNREVIEWED)${C_RESET}"
   emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
   [ -n "$REVIEW_OUTPUT" ] && emit "$REVIEW_OUTPUT"
   ERR_TEXT="$(cat "$ERR_FILE" 2>/dev/null || true)"
@@ -176,15 +176,15 @@ if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PR
   # like a trust problem.
   if printf '%s' "$ERR_TEXT" | grep -qiE 'API_KEY_INVALID|API key not valid'; then
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. The reviewer's API"
-    emit "      key was rejected — check the GEMINI_API_KEY environment variable. (Keys with the newer"
+    emit "      key was rejected. Check the GEMINI_API_KEY environment variable. (Keys with the newer"
     emit "      'AQ.' prefix are valid; a freshly created key can take a few minutes to propagate.)${C_RESET}"
   elif printf '%s' "$ERR_TEXT" | grep -qiE 'UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED'; then
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. The reviewer is not"
-    emit "      authenticated or is sending a stale credential — re-run the reviewer CLI interactively"
+    emit "      authenticated or is sending a stale credential. Re-run the reviewer CLI interactively"
     emit "      and re-select the auth method.${C_RESET}"
   else
     emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. Common cause: Gemini"
-    emit "      needs to trust this folder — add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
+    emit "      needs to trust this folder. Add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
     emit "      .claude-gemini-workflow.conf, or run 'gemini' here once to trust it.${C_RESET}"
   fi
   emit ""
@@ -199,7 +199,7 @@ DETAIL="$(printf '%s\n' "$REVIEW_OUTPUT" | grep -viE '^[[:space:]]*STATUS:' | gr
 if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
   emit ""
   emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_RED}${C_BOLD} ✗ REVIEW FAILED — issues found${C_RESET}"
+  emit "${C_RED}${C_BOLD} ✗ REVIEW FAILED, issues found${C_RESET}"
   emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
   if [ -n "$DETAIL" ]; then
     printf '%s\n' "$DETAIL" | while IFS= read -r line; do
@@ -211,16 +211,16 @@ if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
   fi
   emit ""
   if [ "$REVIEW_MODE" = "block" ]; then
-    emit "${C_RED}[cgw] Commit blocked. Fix the issues above, then re-commit — or bypass with: git commit --no-verify${C_RESET}"
+    emit "${C_RED}[cgw] Commit blocked. Fix the issues above, then re-commit, or bypass with: git commit --no-verify${C_RESET}"
     exit 1
   else
-    emit "${C_YELLOW}[cgw] warn mode — commit NOT blocked, but address the issues above.${C_RESET}"
+    emit "${C_YELLOW}[cgw] warn mode, commit NOT blocked, but address the issues above.${C_RESET}"
     exit 0
   fi
 elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; then
   emit ""
   emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_GREEN}${C_BOLD} ✓ REVIEW PASSED — commit allowed${C_RESET}"
+  emit "${C_GREEN}${C_BOLD} ✓ REVIEW PASSED, commit allowed${C_RESET}"
   emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
   if [ -n "$DETAIL" ]; then
     printf '%s\n' "$DETAIL" | while IFS= read -r line; do
@@ -235,7 +235,7 @@ elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; the
 else
   # Unrecognized / malformed verdict: fail open but make it visible.
   emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Review returned no clear STATUS — allowing commit.${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Review returned no clear STATUS, allowing commit.${C_RESET}"
   emit "$REVIEW_OUTPUT"
   emit ""
   exit 0
