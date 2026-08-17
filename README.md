@@ -45,6 +45,50 @@ practical effect rather than wording, and ties break toward escalation. If the r
 ruled on. This is why the reviewer scaffold insists each finding be specific and evidence-anchored:
 it has to survive being judged by someone who wasn't there.
 
+## What it catches, in practice
+
+A worked example is more convincing than a description, so here is one from this
+repository's own history.
+
+Commit `f91655f` rewrote punctuation across the two hooks. The edit was applied with
+`perl … > file.tmp && mv file.tmp file`, an ordinary enough way to rewrite a file — except
+that the temp file is created with default permissions, so the `mv` replaced two `755`
+hooks with `644` ones. The diff read as a pure punctuation change. Nothing failed: the
+author had checked the rewrite with `bash -n` and a grep, and both said it was fine.
+
+The gate rejected it:
+
+```
+✗ hooks/pre-commit file mode regression: Changing the file permission mode from
+  executable (100755) to non-executable (100644) will prevent Git from executing this
+  pre-commit hook during commits, silently disabling the commit gate.
+  Fix: Revert the file mode change of hooks/pre-commit to maintain 100755.
+```
+
+Shipping that would have installed non-executable gates into every repository that ran
+`install.sh` afterwards, and the failure mode is the worst kind: git skips a hook it cannot
+execute without saying anything, so every later commit would have gone through unreviewed
+while looking exactly like a commit that passed. The person least likely to spot it is the
+one who wrote it, which is the whole premise of an independent reviewer.
+
+Note what the reviewer read to find it. Nobody told it to check file modes; it was in the
+diff header, and it noticed.
+
+## Editing the hooks
+
+Two things bite when modifying `hooks/*`:
+
+**Preserve the mode.** Rewrite in place with `perl -i`, or `chmod +x` afterwards. See above
+for what happens otherwise.
+
+**macOS still ships bash 3.2**, and the hooks target it deliberately. Under `set -u`,
+expanding an empty or unset array is an error, and `${arr+set}` resolves against element 0,
+so an explicitly empty `arr=()` cannot be told apart from an unset one that way. Both have
+been hit here in practice, in the exclusion list and again in a consumer's own check. Use
+`${arr[@]+"${arr[@]}"}` for every array expansion, and `declare -p arr` when you need
+"declared but empty" to differ from "never set". Testing only on a modern bash surfaces
+neither.
+
 ## Install
 
 **1. Get the kit** — clone it once to a stable location outside any single project:
