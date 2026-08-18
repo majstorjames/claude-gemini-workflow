@@ -74,6 +74,47 @@ one who wrote it, which is the whole premise of an independent reviewer.
 Note what the reviewer read to find it. Nobody told it to check file modes; it was in the
 diff header, and it noticed.
 
+## Known failure mode: at-token expansion
+
+**Fixed in the hooks, documented here because the symptom is so misleading.**
+
+The reviewer CLI expands at-prefixed tokens into file paths before the model
+sees the prompt. The reviewer then reads code that was never written, and
+reports on it honestly and with complete confidence.
+
+Reproduce it in one command, with no repository involved beyond a file or two
+to expand into:
+
+```bash
+printf 'Echo this line back EXACTLY:\n\nconst re = /^[^@\\s]+@[^@\\s]+$/ and @media (min-width: 768px)\n' | gemini
+```
+
+Unfixed, the reply comes back mangled, with each at-token replaced by a path to
+some file in the working directory:
+
+```
+const re = /^[^ @docs/some-file.md]+@[^ @docs/some-file.md]+$/ and @src/collections/Media.ts (min-width: 768px)
+```
+
+**Why it matters more than it looks.** A TypeScript codebase is full of
+at-tokens: scoped packages, path aliases, JSDoc tags, decorators. CSS has
+at-rules. So most real diffs arrive corrupted. In one 18KB diff the reviewer
+rejected a correct email regex as broken and claimed every alias import had a
+leading space, while the code compiled cleanly throughout.
+
+**It also explains hangs.** An expanded token can pull whole files into the
+prompt, so a diff that looks small arrives enormous. The same 18KB diff took 57
+seconds raw and 13 seconds neutralised, and larger ones spun at 100% CPU for
+forty minutes.
+
+**The fix**, in `neutralise_at()` in both hooks: a word joiner (U+2060) after
+each at-sign. It stops the token matching and is invisible to the model, which
+still reads `@media` as `@media`. Applied to the diff body, the withheld list,
+the plan body and the GEMINI.md standards, since all four carry at-tokens.
+
+If you see the reviewer confidently describing code that does not match what is
+on disk, check this first, and check the file before acting on the finding.
+
 ## Editing the hooks
 
 Two things bite when modifying `hooks/*`:
