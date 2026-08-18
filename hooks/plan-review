@@ -79,6 +79,25 @@ if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
   exit 0
 fi
 
+# --- neutralise at-expansion ------------------------------------------------
+# The reviewer CLI expands @-prefixed tokens into file paths BEFORE the model
+# sees the prompt, so a diff containing `@media`, `@/lib/thing` or `@scope/pkg`
+# arrives corrupted and the review is of text that was never written.
+#
+# Observed, by asking the CLI to echo a line back verbatim:
+#   [^@\s]                   ->  [^ @docs/toolchain-decisions.md]
+#   @media (min-width: 768px) ->  @apps/web/src/collections/Media.ts (min-width: 768px)
+#
+# The reviewer then reports, honestly and confidently, that the regex and the
+# CSS are broken. Both were fine. It also explains reviews that hang: an
+# expanded token can pull whole files into the prompt.
+#
+# A word joiner after each @ stops the token matching and is invisible to the
+# model, which still reads @media as @media. Verified with the same echo-back.
+neutralise_at() {
+  perl -CSD -pe 's/@/@\x{2060}/g'
+}
+
 # --- build the review prompt -------------------------------------------------
 # Assembled into a file (not a shell var) so large plans never hit argv limits
 # and no quoting in GEMINI.md / the plan can break the script.
@@ -100,10 +119,10 @@ PROMPT_FILE="$SCRATCH/plan-prompt.txt"
   printf '%s\n' "If REJECTED, each bullet should name the problem and end with a concise, actionable, file-anchored fix. Reject only for material issues (architecture/fit, missing requirements or edge cases, broken integration/contracts, correctness/security, or a much simpler alternative) -- never for style nitpicks or wording."
   printf '%s\n' ""
   printf '%s\n' "=== PROJECT STANDARDS (GEMINI.md) ==="
-  if [ -f "$ROOT/GEMINI.md" ]; then cat "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
+  if [ -f "$ROOT/GEMINI.md" ]; then neutralise_at < "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
   printf '%s\n' ""
   printf '%s\n' "=== PLAN UNDER REVIEW ==="
-  printf '%s\n' "$PLAN"
+  printf '%s\n' "$PLAN" | neutralise_at
 } > "$PROMPT_FILE"
 
 # Only pass -m when a model is pinned; otherwise let the CLI use its own default.
