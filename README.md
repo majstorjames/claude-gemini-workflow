@@ -45,6 +45,29 @@ practical effect rather than wording, and ties break toward escalation. If the r
 ruled on. This is why the reviewer scaffold insists each finding be specific and evidence-anchored:
 it has to survive being judged by someone who wasn't there.
 
+## Architect, builder, reviewer
+
+The kit also splits the Claude side into roles, so the expensive planning model only plans and
+the code is written by a model pinned for building:
+
+| Role | Who | Model |
+| --- | --- | --- |
+| Architect: plans, talks it through with you, reviews the diff | main Claude Code session | your strongest planner (e.g. `/model fable`) |
+| Scout: maps the code before planning | `.claude/agents/scout.md` | `haiku` |
+| Builder: implements one plan step, runs tests, reports back | `.claude/agents/implementer.md` | `opus` |
+| Plan gate and commit gate | Gemini, via the two hooks | `REVIEWER_MODEL` |
+| Arbiter: judges rejected-gate findings cold | `.claude/agents/gate-arbiter.md` | inherits the session's |
+| Final say on STOP and ESCALATE items, merging | you | |
+
+One session runs the whole loop: scout maps, the architect writes the plan with its open
+questions (each with a recommendation; irreversible ones flagged **STOP**), the plan gate reviews
+it, you answer only the STOP items, the architect hands each step to the implementer, reviews the
+diff, and commits through the commit gate. Plans, feedback and build reports live in
+`docs/plans/`, so nothing is copied between tools by hand.
+
+The installer seeds `implementer.md` and `scout.md` only if they don't exist. To change a model,
+edit the `model:` line in the agent's frontmatter.
+
 ## What it catches, in practice
 
 A worked example is more convincing than a description, so here is one from this
@@ -321,6 +344,8 @@ templates/
   CLAUDE.section.md            planner scaffold (Claude side)
   GEMINI.section.md            reviewer scaffold (Gemini side)
   agents/gate-arbiter.template.md  arbiter agent that adjudicates failed-gate findings
+  agents/implementer.template.md   builder agent (Opus) that implements one plan step
+  agents/scout.template.md         read-only code-mapping agent (Haiku)
   docs/plans/*.template.md     plan + feedback skeletons
 
 seeded in your repo (create-if-missing):

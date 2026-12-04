@@ -126,6 +126,22 @@ else
   ARBITER_CREATED=1
 fi
 
+# 2b') builder + scout agents (create-if-missing). Same never-overwrite policy:
+#      a repo may have tuned its own implementer (scope rules, test commands).
+for AGENT in implementer scout; do
+  AGENT_SRC="$SRC_DIR/templates/agents/$AGENT.template.md"
+  AGENT_DEST="$ROOT/.claude/agents/$AGENT.md"
+  if [ -f "$AGENT_DEST" ]; then
+    echo "  skip .claude/agents/$AGENT.md (exists)"
+  elif [ "$DRY_RUN" = 1 ]; then
+    echo "  would create .claude/agents/$AGENT.md"
+  else
+    mkdir -p "$ROOT/.claude/agents"
+    cp "$AGENT_SRC" "$AGENT_DEST"
+    echo "  created .claude/agents/$AGENT.md"
+  fi
+done
+
 # 2c) escalation ledger (create-if-missing). The arbiter template instructs the
 #     arbiter to read decisions.md before ruling, so ship the file it expects
 #     instead of leaving a dangling reference. Never overwritten — it accumulates
