@@ -8,6 +8,14 @@ You work alongside Gemini CLI as a "suggest and double-check" team.
 - **Handoff:** after writing a plan, notify the user so Gemini can review it.
 - **Integrate:** before executing, read `docs/plans/GEMINI_FEEDBACK.md` and **address each finding: fix it, or justify in the plan why not.** Don't silently skip critiques.
 - **Automatic plan gate:** whenever you submit a plan via plan mode (the `ExitPlanMode` tool), a hook runs Gemini over it first. If it comes back with issues (block mode), the plan is denied and Gemini's feedback is handed back to you: read it, revise the plan, and resubmit.
+- **Open questions:** end every plan with its open questions, each with options and a marked recommendation. Flag any question that touches data that can't be restored, money, credentials or deletion as **STOP**: it waits for the user. Everything else follows the recommendation.
+
+## Architect and builder
+- **You are the architect** (run the main session on the strongest planning model, e.g. `/model fable`). You plan, talk the plan through with the user, and review what gets built.
+- **Map first:** before planning a multi-file change, use the `scout` agent to map the code it touches.
+- **Delegate the building:** hand each implementation step of the approved plan to the `implementer` agent (the builder, pinned to Opus in its frontmatter). Don't write the implementation in the main session.
+- **Review the diff yourself:** after the implementer returns, read the actual `git diff` against the plan before committing, and append its build report to the plan file under `## Build report`.
+- **Irreversible means ask:** never run anything that can't be undone (migrations or writes against real data, deletes, payments, credentials, force pushes) without the user's explicit go-ahead in this session.
 
 ## Branch discipline
 - Agent-driven work happens on a **feature branch**: never commit directly to the default branch (`main` / `master`). Create the branch before the first commit.

@@ -9,8 +9,9 @@ REVIEWER_CMD="gemini"
 # Leave empty to use the reviewer CLI's own default model.
 # NOTE: the gemini CLI does NOT validate this: an unknown id silently falls
 # back to a default, so only pin a confirmed-real model id.
-# gemini-3.5-flash is the "most intelligent" flash and a strong reviewer.
-REVIEWER_MODEL="gemini-3.5-flash"
+# gemini-3.8-flash (stable, built for long-horizon software engineering) is the
+# current strong, cheap reviewer. Confirm the CLI really runs it after changing.
+REVIEWER_MODEL="gemini-3.8-flash"
 
 # "block" = a STATUS: REJECTED review aborts the commit (exit 1).
 # "warn"  = always print the review but never block the commit.
