@@ -23,11 +23,13 @@ at the Codex usage limit).
 ## Branch discipline
 - Agent-driven work happens on a **feature branch**: never commit directly to the default branch (`main` / `master`). Create the branch before the first commit.
 - **Merging to the default branch is the user's call, not yours.** Hand over the branch (or open a PR) and stop there; don't merge, fast-forward, or push to the default branch on your own initiative.
-- **PR review before hand-off:** after the last commit on a branch, run `bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"` (one Gemini review of the whole branch diff). Put its result in the hand-off. If it rejects, fix through the normal commit loop and run it again. If it reports NOT REVIEWED, say so: don't present the branch as reviewed.
+- **PR review before hand-off:** after the last commit on a branch, run `bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"`. The script, not you, decides whether a review is needed: it reviews only branches that change code in the repo's sensitive paths, and otherwise passes with "not required: no sensitive paths". Don't pass `--force`, `--full` or `--reset` on your own: `--force` only when the user asks for a review of that PR, `--reset` only on the user's word. Put its result in the hand-off.
+  - If it rejects, fix through the normal commit loop and run it again. A re-run reviews only the files changed since, plus their tests. After the second re-run, or exit 2 with "re-run limit", stop and take the findings to the user.
+  - If it reports NOT REVIEWED, say so: don't present the branch as reviewed.
 
 ## Autonomous Commit Workflow
 - When a task is complete, stage and commit the change.
-- A pre-commit hook reviews the staged diff as a quality gate: Gemini by default, or Codex when the repo opts in (Gemini only when Codex's usage limit is reached; docs-only commits are skipped and covered by the PR review). Any reviewer failure blocks the commit: retry, don't work around it.
+- A pre-commit hook reviews the staged diff as a quality gate: Gemini by default, or Codex when the repo opts in (Gemini only when Codex's usage limit is reached; docs-only commits are skipped). Any reviewer failure blocks the commit: retry, don't work around it.
 - **Findings about code outside the diff:** the reviewer tags each finding `[in diff]` or `[outside diff]`. Before changing anything for an `[outside diff]` finding, or one that names a file or symbol not in the diff, **open that code and check the claim**. If it is wrong, don't change code to satisfy it: take it to the gate-arbiter.
 - On `STATUS: REJECTED`: if the repo defines a gate-arbiter agent (`.claude/agents/gate-arbiter.md`), pass the staged diff and the findings to it and act on its verdicts:
   - **VALID:** fix via the implementer.

@@ -484,3 +484,28 @@ repo's own (Gemini) commit gate.
 - **V2, the NOT REVIEWED banner in a real Claude Code approval dialog.** The hook side is tested
   (T14); the dialog rendering needs a live session.
 - **A real Plus-limit error payload.** Matched by codes and text; not yet observed.
+
+---
+
+## Amendment R10: risk-based PR review (owner ruling, 28 Dec 2026)
+
+Replaces "each PR gets one review" in R2.
+- **Who decides.** `review-pr` reviews a PR only if it changes code matching a
+  `REVIEW_SENSITIVE_PATHS` glob. Everything else gets `not required: no sensitive paths` and exits 0.
+  The script makes the decision from the repo's list; the agent never does.
+- **What doesn't count.** Changes only to tests (`REVIEW_TEST_PATTERNS`) or to docs
+  (`DOCS_ONLY_PATTERNS`, minus the steering files) never make a PR sensitive.
+- **Fail-safe.** If the list is missing or empty, every PR is reviewed.
+- **Asking for a review.** The user can ask for a review of any PR; the agent then runs `--force`.
+- **Re-runs.**
+  - After a rejection, the next run reviews only the files changed since the rejected head, plus
+    their tests (same-stem test files in the PR), with the earlier findings.
+  - At most `PR_REVIEW_MAX_RERUNS` (2) re-runs, then the PR goes to the user. A third run is
+    refused with exit 2.
+  - State lives in `<git-dir>/claude-gemini-workflow/pr-review-state-<branch>.tsv`. It is cleared on
+    approval, reset when the branch history is rewritten, or cleared by `--reset` (the user's call).
+- **Unchanged:** commit reviews (Codex at medium, Gemini at the Codex limit), plan reviews and the
+  NOT REVIEWED handling.
+- **Known gap, accepted.** A docs-only change skips the commit review and never triggers a PR review,
+  so it is not reviewed at all. Steering files never count as docs.
+- **Tests:** T17 (13 checks). The suite has 128 checks.

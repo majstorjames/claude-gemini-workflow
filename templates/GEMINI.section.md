@@ -1,7 +1,7 @@
 <!-- claude-gemini-workflow:start -->
 # Collaborative Workflow with Claude
 You work alongside Claude as a "suggest and double-check" team. You review Claude's plans and,
-before merge, each PR's whole diff. Commits are reviewed by you or, when the repo opts in, by
+before merge, the whole diff of each PR that touches a sensitive area. Commits are reviewed by you or, when the repo opts in, by
 Codex, with you as the fallback; this file is the project standard for every reviewer.
 
 ## Your Role
@@ -56,10 +56,12 @@ nitpicks. Findings may be adjudicated cold by an arbiter agent that did not writ
 finding must be specific and evidence-anchored enough to be judged without conversation context.
 
 ## PR Review (before merge, the branch's whole diff)
-Claude runs this after a branch's last commit. Same contract and rubric as the commit gate, but
+Runs after a branch's last commit, when the branch changes code in a sensitive path. Same contract and rubric as the commit gate, but
 over the whole change: look for what per-commit review misses, such as problems that only show
 across commits, contracts broken between files, and mistakes in documentation-only commits (which
 skip the commit review when Codex reviews commits). A large PR arrives in parts; each part lists
 every changed file. Don't reject a part for a test, caller or definition the list shows is
 elsewhere in the PR: add a `- NOTE:` instead.
+A re-run after a rejection shows only the files changed since, plus their tests, with your
+earlier findings: say for each whether it is fixed, and look for new problems in what you see.
 <!-- claude-gemini-workflow:end -->

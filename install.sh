@@ -409,7 +409,8 @@ echo "  - The commit review runs on 'git commit'. --no-verify only when you deci
 echo "    a specific commit."
 echo "  - Codex is OFF unless you opt in: uncomment REVIEWER_CHAIN=\"codex gemini\" in"
 echo "    .claude-gemini-workflow.conf, then: npm install -g @openai/codex && codex login"
-echo "  - Before merging a branch, review the whole PR:"
+echo "  - Before merging a branch, run the PR review (reviews only PRs that touch"
+echo "    REVIEW_SENSITIVE_PATHS; an empty list means every PR):"
 echo "    bash \"\$(git rev-parse --git-common-dir)/hooks/cgw/review-pr\""
 if [ "$ARBITER_CREATED" = 1 ]; then
   echo "  - IMPORTANT: edit .claude/agents/gate-arbiter.md and fill in the UNDISMISSABLE CONCERNS"

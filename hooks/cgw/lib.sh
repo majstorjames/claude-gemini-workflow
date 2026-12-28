@@ -65,7 +65,7 @@ cgw_apply_defaults() {
   CGW_HAS_CODEX=0
   case " $REVIEWER_CHAIN " in *" codex "*) CGW_HAS_CODEX=1 ;; esac
   # Docs-only commits skip the commit review only when Codex is in the chain
-  # (the PR review covers them). Gemini-only installs keep reviewing them.
+  # (docs never trigger a PR review either). Gemini-only installs keep reviewing them.
   REVIEW_SKIP_DOCS_ONLY="${REVIEW_SKIP_DOCS_ONLY:-$CGW_HAS_CODEX}"
   if ! declare -p DOCS_ONLY_PATTERNS >/dev/null 2>&1; then
     # Extensions only, no whole-directory wildcard: code or a schema under docs/
@@ -78,6 +78,11 @@ cgw_apply_defaults() {
                         '**/.claude/**' '**/templates/**' )
   if ! declare -p REVIEW_SENSITIVE_PATHS >/dev/null 2>&1; then
     REVIEW_SENSITIVE_PATHS=()
+  fi
+  # Test files: changes only to these (or to docs) never make a PR sensitive.
+  if ! declare -p REVIEW_TEST_PATTERNS >/dev/null 2>&1; then
+    REVIEW_TEST_PATTERNS=( '**/*.test.*' '**/*.spec.*' '**/*_test.*' '**/__tests__/**'
+                           '**/test/**' '**/tests/**' '**/e2e/**' )
   fi
 }
 
@@ -155,6 +160,26 @@ cgw_is_docs_only() {
   [ "$never" -eq 0 ] || return 1
   docs="$(cgw_match_globs ${DOCS_ONLY_PATTERNS[@]+"${DOCS_ONLY_PATTERNS[@]}"} < "$paths_file" | grep -c . || true)"
   [ "$docs" -eq "$total" ]
+}
+
+# Paths on stdin that are code in a sensitive area: printed as "area<TAB>path".
+# Tests and docs never count (a steering file such as GEMINI.md is not "docs").
+cgw_sensitive_code_paths() {
+  local tmp entry area glob
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cgw-paths.XXXXXX")"
+  cat > "$tmp"
+  {
+    cgw_match_globs ${REVIEW_TEST_PATTERNS[@]+"${REVIEW_TEST_PATTERNS[@]}"} < "$tmp"
+    cgw_match_globs ${DOCS_ONLY_PATTERNS[@]+"${DOCS_ONLY_PATTERNS[@]}"} < "$tmp" \
+      | grep -vxF -f <(cgw_match_globs "${DOCS_NEVER_PATTERNS[@]}" < "$tmp"; printf '%s\n' '/dev/null/none') || true
+  } | sort -u > "$tmp.skip"
+  grep -vxF -f <(cat "$tmp.skip"; printf '%s\n' '/dev/null/none') "$tmp" > "$tmp.code" || true
+  for entry in ${REVIEW_SENSITIVE_PATHS[@]+"${REVIEW_SENSITIVE_PATHS[@]}"}; do
+    area="${entry%%|*}"; glob="${entry#*|}"
+    [ -n "$area" ] && [ -n "$glob" ] && [ "$area" != "$entry" ] || continue
+    cgw_match_globs "$glob" < "$tmp.code" | sed "s|^|$area	|"
+  done
+  rm -f "$tmp" "$tmp.skip" "$tmp.code"
 }
 
 # --- prompt pieces -----------------------------------------------------------

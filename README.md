@@ -2,7 +2,7 @@
 
 A portable, drop-in kit for the **"Claude plans → an independent model reviews"** collaboration
 loop. Claude acts as architect/planner; a reviewer double-checks the _plans_, every _commit_ and,
-before merge, the whole _PR_. Gemini reviews everything by default. Optionally, Codex (signed in
+before merge, the whole _PR_ when it touches a sensitive area. Gemini reviews everything by default. Optionally, Codex (signed in
 with a ChatGPT plan) reviews commits, with Gemini as the fallback at the Codex usage limit: see
 [Which reviewer runs when](#which-reviewer-runs-when).
 
@@ -34,8 +34,10 @@ remembers to run it:
 A third review is run by Claude rather than a hook:
 
 - **PR review** — before asking you to merge, Claude runs
-  `bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"`: one Gemini review of the
-  branch's whole diff, split into parts only when it is large. See [PR review](#pr-review).
+  `bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"`. The script decides from the
+  repo's sensitive-path list whether a review is needed: if the branch changes code in a sensitive
+  area, Gemini reviews the whole diff, split into parts only when it is large; otherwise it passes
+  with "not required". See [PR review](#pr-review).
 
 **Optional — arbitration.** A rejected gate doesn't mean the reviewer was right. If the repo has a
 `.claude/agents/gate-arbiter.md` agent (the installer seeds one), Claude routes the findings there
@@ -95,7 +97,7 @@ edit the `model:` line in the agent's frontmatter.
 | --- | --- | --- |
 | Plan (`ExitPlanMode` hook) | Gemini | Gemini |
 | Commit (pre-commit hook) | Gemini, every commit | **Codex**, every commit except docs-only; **Gemini only when the Codex usage limit is reached** |
-| PR, before merge (`review-pr`) | Gemini | Gemini |
+| PR, before merge (`review-pr`) | Gemini, if the PR changes code under `REVIEW_SENSITIVE_PATHS` (every PR when the list is empty) | Same |
 
 Codex is **off unless you turn it on**. A conf that never mentions `REVIEWER_CHAIN` keeps
 reviewing every commit with `REVIEWER_CMD` exactly as before, and upgrading the kit never turns
@@ -148,8 +150,9 @@ tried anyway, and a limit error from the run itself (usage-limit codes, HTTP 429
 also falls back to Gemini. Nothing is ever waved through: the fallback still reviews, and with no
 fallback configured the commit blocks. Commit reviews resume on Codex once the window resets.
 
-**Docs-only commits** skip the commit review when Codex is in the chain; the PR review covers
-them.
+**Docs-only commits** skip the commit review when Codex is in the chain. Docs never trigger a PR
+review either, so a pure docs change isn't reviewed at all. That's deliberate: the patterns below
+keep anything that steers behaviour out of "docs".
 - A commit is docs-only when every path matches `DOCS_ONLY_PATTERNS`, which lists file extensions
   only (`*.md`, `*.mdx`, `*.txt`, `*.rst`, `LICENSE`), so code or a schema under `docs/` is still
   reviewed.
@@ -176,7 +179,26 @@ Run it after the last commit on a branch, before the merge:
 bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"            # base: origin/HEAD, origin/main, …, main
 bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" --base origin/develop
 bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" --comment  # also post the summary on the PR (gh)
+bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" --force    # review even with no sensitive path
 ```
+
+- **Risk-based: the script decides, never the agent.**
+  - A review runs only if the branch changes code matching a `REVIEW_SENSITIVE_PATHS` glob, and
+    the script prints which files triggered it.
+  - Changes only to tests (`REVIEW_TEST_PATTERNS`) or docs (`DOCS_ONLY_PATTERNS`) don't count, even
+    under a sensitive path.
+  - Otherwise it prints `not required: no sensitive paths` and exits 0.
+  - **No list, or an empty one, means every PR is reviewed.**
+  - You can ask for a review of any PR: Claude then runs it with `--force`.
+- **Re-runs after a rejection are scoped and capped.**
+  - The next run reviews only the files changed since the rejected commit, plus their tests (a test
+    file in the PR with the same stem), and passes the earlier findings to the reviewer.
+  - At most `PR_REVIEW_MAX_RERUNS` (default 2) re-runs. After a second re-run rejects, the summary
+    says the PR goes to you, and a third run is refused (exit 2) without calling the reviewer.
+  - `--full` makes a re-run cover the whole PR (it still counts). `--reset` clears the branch's
+    count; use it only when you decide to.
+  - Running again with no new commits since a rejection exits 1 at once, with no reviewer call.
+  - Approval clears the state. Rewriting the branch's history starts over.
 
 - **What it reviews:** the branch's diff from its merge base, with the same withheld-file,
   deleted-file and referenced-file handling as the commit gate.
@@ -186,12 +208,12 @@ bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" --comment  # also p
   told not to reject for a test or caller that the list shows is elsewhere in the PR.
 - **Verdict:** the PR passes only if every part is approved. A part that errors or times out is
   retried once, then reported **NOT REVIEWED**.
-- **Exit status:** 0 passed, 1 rejected, 2 not reviewed.
+- **Exit status:** 0 passed or not required, 1 rejected, 2 not reviewed or re-run limit reached.
 - **Summary:** saved to `.git/claude-gemini-workflow/pr-review-<sha>.md`.
 - **Who merges:** the PR review never merges anything. Merging stays your call.
 
-**Cost.** The PR review is the only paid Gemini use once Codex reviews commits. Per PR it costs
-about:
+**Cost.** The PR review is the only paid Gemini use once Codex reviews commits, and only PRs that
+touch a sensitive path pay it. Per reviewed PR it costs about:
 
 ```
 parts × (part diff bytes + ~26 KB of instructions and context) × ~0.74 tokens/byte  × input price
@@ -403,7 +425,9 @@ of each:
 - **Gemini:** `GEMINI_MODEL`, the model when Gemini is the fallback, PR or plan reviewer.
 - **Docs-only commits:** `REVIEW_SKIP_DOCS_ONLY`, `DOCS_ONLY_PATTERNS`.
 - **Sensitive areas:** `REVIEW_SENSITIVE_PATHS`.
-- **PR review:** `PR_REVIEW_BASE`, `PR_REVIEW_PART_BYTES`, `PR_REVIEW_MAX_PART_BYTES`.
+- **PR review:** `PR_REVIEW_BASE`, `PR_REVIEW_PART_BYTES`, `PR_REVIEW_MAX_PART_BYTES`,
+  `PR_REVIEW_MAX_RERUNS`, `REVIEW_TEST_PATTERNS`. Which PRs are reviewed comes from
+  `REVIEW_SENSITIVE_PATHS`.
 - **Plan gate timing:** `PLAN_REVIEW_BUDGET_SECONDS`, `PLAN_REVIEW_ATTEMPT_SECONDS`.
 - **Timeouts and context:** `REVIEW_TIMEOUT_SECONDS`, `REVIEW_CONTEXT_MAX_BYTES`,
   `REVIEW_REFERENCED_FILES`.

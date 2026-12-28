@@ -61,8 +61,8 @@ export GEMINI_CLI_TRUST_WORKSPACE=true
 # Uncomment REVIEWER_CHAIN to review commits with Codex first. Gemini then
 # reviews a commit ONLY when the Codex usage limit (your ChatGPT plan's) is
 # reached. Any other Codex failure (timeout, error, signed out, unclear reply)
-# BLOCKS the commit. Docs-only commits skip the commit review; the PR review
-# covers them. Gemini stays the plan reviewer and the PR reviewer.
+# BLOCKS the commit. Docs-only commits skip the commit review (and docs never
+# trigger a PR review). Gemini stays the plan reviewer and the PR reviewer.
 # Needs: npm install -g @openai/codex, then `codex login` (choose ChatGPT), and
 # python3. Codex runs from an empty temp folder with every tool disabled, so it
 # sees only the prompt, never the repo or .env files. Local only, no cloud.
@@ -101,11 +101,18 @@ export GEMINI_CLI_TRUST_WORKSPACE=true
 # )
 
 # PR review: bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"
-# Gemini reviews the branch's whole diff once before merge, in one prompt up to
-# PR_REVIEW_PART_BYTES, otherwise in parts that keep a file with its tests.
+# Risk-based: Gemini reviews the branch's whole diff before merge only if it
+# changes code under a REVIEW_SENSITIVE_PATHS glob (tests and docs don't count).
+# An empty or missing list means EVERY PR is reviewed. --force reviews any PR.
+# One prompt up to PR_REVIEW_PART_BYTES, otherwise parts that keep a file with
+# its tests. After a rejection, re-runs cover only the files changed since, plus
+# their tests, at most PR_REVIEW_MAX_RERUNS times; then the PR goes to the user.
 # PR_REVIEW_BASE="origin/main"
 # PR_REVIEW_PART_BYTES=400000
 # PR_REVIEW_MAX_PART_BYTES=1500000
+# PR_REVIEW_MAX_RERUNS=2
+# Test files (changes only to these don't make a PR sensitive):
+# REVIEW_TEST_PATTERNS=( '**/*.test.*' '**/*.spec.*' '**/*_test.*' '**/__tests__/**' '**/test/**' '**/tests/**' '**/e2e/**' )
 
 # Plan gate timing. Claude Code cancels the hook at 300 s (and would then let the
 # plan through), so the hook finishes inside this budget: attempt 1 gets up to

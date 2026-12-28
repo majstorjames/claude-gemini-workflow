@@ -10,7 +10,7 @@
 #   * REVIEWER_CHAIN unset: REVIEWER_CMD (default gemini) reviews every commit.
 #   * REVIEWER_CHAIN="codex gemini" (opt-in): Codex reviews; Gemini only when the
 #     Codex (ChatGPT plan) usage limit is reached. Docs-only commits are skipped
-#     (the PR review covers them).
+#     (steering files such as GEMINI.md never count as docs).
 #
 # Fails CLOSED: a missing reviewer, an error, a timeout or a reply without a
 # clear STATUS blocks the commit. Only Codex's usage limit falls back.
@@ -86,7 +86,7 @@ fi
 # --- docs-only commits (Codex chains only, by default) -------------------------
 if [ "$REVIEW_SKIP_DOCS_ONLY" = 1 ] && cgw_is_docs_only "$PATHS_FILE"; then
   N="$(grep -c . "$PATHS_FILE" | tr -d ' ')"
-  emit "[cgw] docs-only commit ($N files): no commit review; the PR review covers it."
+  emit "[cgw] docs-only commit ($N files): no commit review."
   exit 0
 fi
 

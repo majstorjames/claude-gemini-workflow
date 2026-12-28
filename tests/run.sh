@@ -30,6 +30,8 @@ bad() {
 }
 # check "description" command... : pass when the command succeeds.
 check() { local desc="$1"; shift; if "$@"; then ok "$desc"; else bad "$desc"; fi; }
+# checke "description" 'compound shell expression' : the whole expression must hold.
+checke() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 has()   { printf '%s' "$1" | grep -qF -- "$2"; }
 hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 filehas() { grep -qF -- "$2" "$1" 2>/dev/null; }
@@ -371,7 +373,7 @@ if want T13; then begin T13 "PR review"
   check "one rejected part fails the PR (exit 1)" [ "$RC" = 1 ]
   reset_stubs
   gemini_reply 1 1 0 "boom"
-  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  RC=0; OUT="$(bash "$RPR" --reset 2>&1)" || RC=$?
   if [ "$RC" = 0 ] && has "$OUT" "attempt 2"; then ok "a failed part is retried once and then passes"; else bad "a failed part is retried once and then passes"; fi
   reset_stubs
   gemini_reply 1 1 0 "boom"; gemini_reply 2 1 0 "boom again"
@@ -464,6 +466,66 @@ if want T15; then begin T15 "Installer checks"
   printf 'Not logged in\n' > "$STUB_DIR/login.txt"
   RC=0; OUT="$(bash "$KIT/install.sh" --yes 2>&1)" || RC=$?
   check "Codex not signed in: tells you to run codex login" has "$OUT" "Run: codex login"
+  OUT=""
+fi
+
+if want T17; then begin T17 "PR review is risk-based, re-runs are scoped and limited"
+  setup_repo
+  conf_add "REVIEW_SENSITIVE_PATHS=( 'sign-in|src/auth/**' 'hooks|scripts/hooks/**' )"
+  RPR="$(git rev-parse --git-common-dir)/hooks/cgw/review-pr"
+  git switch -q -c plain
+  mkdir -p src/ui; printf 'export const b = 1;\n' > src/ui/button.ts; git add src; git commit -q --no-verify -m ui
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "no sensitive path: not required, passes, no reviewer call" '[ "$RC" = 0 ] && has "$OUT" "not required: no sensitive paths" && [ "$(calls gemini)" = 0 ]'
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" --force 2>&1)" || RC=$?
+  checke "--force reviews it anyway" '[ "$RC" = 0 ] && [ "$(calls gemini)" = 1 ] && has "$OUT" "because --force"'
+  git switch -q main; git switch -q -c tests-only
+  mkdir -p src/auth; printf 'it("x", () => {});\n' > src/auth/login.test.ts; printf '# auth\n' > src/auth/README.md
+  git add src; git commit -q --no-verify -m tests
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "tests and docs under a sensitive path don't count" '[ "$RC" = 0 ] && has "$OUT" "not required" && [ "$(calls gemini)" = 0 ]'
+  git switch -q main; git switch -q -c sensitive
+  mkdir -p src/auth; printf 'export const login = 1;\n' > src/auth/login.ts; printf 'it("l", () => {});\n' > src/auth/login.test.ts
+  printf 'export const other = 1;\n' > other.ts
+  git add src other.ts; git commit -q --no-verify -m auth
+  reset_stubs
+  gemini_reply default 0 0 "STATUS: REJECTED
+- [in diff] src/auth/login.ts: no rate limit. Fix: add one."
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "a sensitive file: reviewed, and the rejection fails it" '[ "$RC" = 1 ] && has "$OUT" "required: 1 sensitive file" && [ "$(calls gemini)" = 1 ]'
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "no new commits since the rejection: still rejected, no reviewer call" '[ "$RC" = 1 ] && [ "$(calls gemini)" = 0 ]'
+  printf 'export const login = 2;\n' > src/auth/login.ts; git add src; git commit -q --no-verify -m fix1
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  P="$(last_prompt gemini)"
+  checke "re-run 1 reviews only the changed file and its test" 'grep -q "^+++ b/src/auth/login.ts" "$P" && grep -q "^+++ b/src/auth/login.test.ts" "$P" && ! grep -q "^+++ b/other.ts" "$P"'
+  check "…with the earlier findings" filehas "$P" "no rate limit"
+  check "…and says it is re-run 1 of 2" filehas "$P" "RE-RUN 1 OF 2"
+  printf 'export const login = 3;\n' > src/auth/login.ts; git add src; git commit -q --no-verify -m fix2
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "re-run 2 rejected: the summary sends it to the user" '[ "$RC" = 1 ] && has "$OUT" "Re-run limit reached: this goes to the user"'
+  printf 'export const login = 4;\n' > src/auth/login.ts; git add src; git commit -q --no-verify -m fix3
+  reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "a third re-run is refused (exit 2), no reviewer call" '[ "$RC" = 2 ] && has "$OUT" "re-run limit" && [ "$(calls gemini)" = 0 ]'
+  reset_stubs; rm -f "$STUB_DIR/gemini.default"
+  RC=0; OUT="$(bash "$RPR" --reset 2>&1)" || RC=$?
+  checke "--reset (the user's call) reviews the whole PR again" '[ "$RC" = 0 ] && grep -q "^+++ b/other.ts" "$(last_prompt gemini)"'
+  reset_stubs
+  printf 'export const login = 5;\n' > src/auth/login.ts; git add src; git commit -q --no-verify -m more
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "after an approval the next run is a fresh full review" 'grep -q "^+++ b/other.ts" "$(last_prompt gemini)" && hasnt "$OUT" "Re-run"'
+  grep -v '^REVIEW_SENSITIVE_PATHS=' .claude-gemini-workflow.conf > c.tmp && mv c.tmp .claude-gemini-workflow.conf
+  conf_add 'REVIEW_SENSITIVE_PATHS=()'
+  git switch -q plain; reset_stubs
+  RC=0; OUT="$(bash "$RPR" 2>&1)" || RC=$?
+  checke "an empty list reviews every PR" '[ "$(calls gemini)" = 1 ] && has "$OUT" "every PR is reviewed"'
   OUT=""
 fi
 

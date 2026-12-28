@@ -6,12 +6,26 @@
 # configured REVIEWER_CMD when Codex is not in the chain). Run it after the last
 # commit, before asking for the merge:
 #
-#   bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" [--base <ref>] [--comment]
+#   bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" [options]
 #
 #   --base <ref>  what the branch will merge into (default: PR_REVIEW_BASE, then
 #                 origin/HEAD, origin/main, origin/master, main, master)
 #   --comment     also post the summary on the branch's PR with `gh pr comment`.
 #                 Off by default: posting is outward-facing.
+#   --force       review even when no sensitive path is touched (the user asked).
+#   --full        after a rejection, re-review the whole PR instead of only the
+#                 files changed since. Still counts as a re-run.
+#   --reset       forget this branch's earlier rejection and re-run count. The
+#                 user's call only.
+#
+# Risk-based: the script, never the agent, decides whether a review is needed.
+# Only a PR that changes code under a REVIEW_SENSITIVE_PATHS glob is reviewed;
+# changes only to tests or docs don't count. No list (or an empty one) means
+# every PR is reviewed. Otherwise: "not required: no sensitive paths", exit 0.
+#
+# After a rejection, the next run re-reviews only the files changed since the
+# rejected head, plus their tests, with the earlier findings. At most
+# PR_REVIEW_MAX_RERUNS (default 2) re-runs; after that the PR goes to the user.
 #
 # A diff up to PR_REVIEW_PART_BYTES (default 400 KB) is reviewed in one prompt.
 # A bigger one is split into parts that keep related files together (a file and
@@ -19,7 +33,8 @@
 # part is APPROVED. A part whose review fails or is unclear is retried once and
 # then reported NOT REVIEWED.
 #
-# Exit: 0 passed, 1 rejected, 2 not reviewed (or could not run).
+# Exit: 0 passed (or not required), 1 rejected, 2 not reviewed, could not run,
+# or the re-run limit was reached.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -42,19 +57,23 @@ cgw_setup_output
 
 PR_REVIEW_PART_BYTES="${PR_REVIEW_PART_BYTES:-400000}"
 PR_REVIEW_MAX_PART_BYTES="${PR_REVIEW_MAX_PART_BYTES:-1500000}"
+PR_REVIEW_MAX_RERUNS="${PR_REVIEW_MAX_RERUNS:-2}"
 if [ -z "${PR_REVIEW_CMD:-}" ]; then
   if [ "$CGW_HAS_CODEX" = 1 ]; then PR_REVIEW_CMD="gemini"; else PR_REVIEW_CMD="$REVIEWER_CMD"; fi
 fi
 
 not_reviewed() { emit "${C_RED}[cgw] PR review NOT RUN: $1${C_RESET}"; exit 2; }
 
-BASE_ARG=""; COMMENT=0
+BASE_ARG=""; COMMENT=0; FORCE=0; FULL=0; RESET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) [ $# -ge 2 ] || not_reviewed "--base needs a ref"; BASE_ARG="$2"; shift 2 ;;
     --comment) COMMENT=1; shift ;;
-    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) not_reviewed "unknown option $1 (supported: --base <ref>, --comment)" ;;
+    --force) FORCE=1; shift ;;
+    --full) FULL=1; shift ;;
+    --reset) RESET=1; shift ;;
+    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) not_reviewed "unknown option $1 (supported: --base <ref>, --comment, --force, --full, --reset)" ;;
   esac
 done
 
@@ -96,6 +115,49 @@ comm -23 \
   <(git diff --name-only --diff-filter=ACMRD "$MB" HEAD | sort) \
   <(git diff --name-only --diff-filter=ACMRD "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} | sort) \
   > "$WORK/withheld.txt" || true
+# --- is a review required? (decided here, from the path list) -------------------
+git diff --name-only --no-renames "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/reviewable.txt"
+SENSITIVE_HITS="$(cgw_sensitive_code_paths < "$WORK/reviewable.txt")"
+if [ "${#REVIEW_SENSITIVE_PATHS[@]}" -eq 0 ]; then
+  GATE_NOTE="no REVIEW_SENSITIVE_PATHS list, so every PR is reviewed"
+elif [ -n "$SENSITIVE_HITS" ]; then
+  GATE_NOTE="required: $(printf '%s\n' "$SENSITIVE_HITS" | wc -l | tr -d ' ') sensitive file(s)"
+elif [ "$FORCE" = 1 ]; then
+  GATE_NOTE="not required (no sensitive paths), reviewed because --force was given"
+else
+  N="$(grep -c . "$WORK/reviewable.txt" | tr -d ' ')"
+  emit "[cgw] PR review not required: no sensitive paths ($N file(s) checked; tests and docs don't count)."
+  exit 0
+fi
+emit "[cgw] PR review ${GATE_NOTE}."
+if [ -n "$SENSITIVE_HITS" ]; then printf '%s\n' "$SENSITIVE_HITS" | awk -F'\t' '{ print "        " $1 ": " $2 }' >&2; fi
+
+# --- earlier rejection on this branch? Then this is a re-run --------------------
+BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "detached-$HEAD_SHA")"
+STATE="$SCRATCH/pr-review-state-$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '_').tsv"
+[ "$RESET" = 1 ] && rm -f "$STATE" "$STATE.findings" && emit "[cgw] Earlier PR review state for $BRANCH cleared (--reset)."
+RERUN=0; PREV_HEAD=""
+if [ -f "$STATE" ]; then
+  PREV_HEAD="$(sed -n 's/^head	//p' "$STATE")"
+  PREV_RERUNS="$(sed -n 's/^reruns	//p' "$STATE")"
+  if [ -n "$PREV_HEAD" ] && git merge-base --is-ancestor "$PREV_HEAD" HEAD 2>/dev/null; then
+    RERUN=$(( ${PREV_RERUNS:-0} + 1 ))
+  else
+    rm -f "$STATE" "$STATE.findings"   # history was rewritten: start over
+  fi
+fi
+if [ "$RERUN" -gt 0 ]; then
+  if [ "$RERUN" -gt "$PR_REVIEW_MAX_RERUNS" ]; then
+    emit "${C_RED}${C_BOLD}[cgw] PR review: the re-run limit ($PR_REVIEW_MAX_RERUNS) is used up for $BRANCH. Not reviewed again.${C_RESET}"
+    emit "${C_RED}      Take the last findings to the user: $STATE.findings${C_RESET}"
+    exit 2
+  fi
+  if [ "$PREV_HEAD" = "$HEAD_SHA" ]; then
+    emit "${C_RED}[cgw] Nothing changed since the PR review rejected $HEAD_SHA; still rejected.${C_RESET}"
+    exit 1
+  fi
+fi
+
 git diff --diff-filter=ACMR "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/full.diff"
 if [ ! -s "$WORK/full.diff" ]; then
   # A branch that only deletes files is reviewed on what it removes.
@@ -120,6 +182,31 @@ perl -e '
   open(my $m, ">", "$dir/manifest.tsv") or die;
   print $m "$_->[0]\t$size{$_->[0]}\t$_->[1]\n" for @order;
 ' "$WORK"
+
+cp "$WORK/manifest.tsv" "$WORK/manifest-all.tsv"
+
+# A re-run reviews only the files changed since the rejected head, plus their
+# tests (test files in the PR whose stem matches a changed file's stem).
+if [ "$RERUN" -gt 0 ] && [ "$FULL" != 1 ]; then
+  git diff --name-only --no-renames "$PREV_HEAD" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/changed-since.txt"
+  cut -f3 "$WORK/manifest-all.tsv" | cgw_match_globs ${REVIEW_TEST_PATTERNS[@]+"${REVIEW_TEST_PATTERNS[@]}"} > "$WORK/pr-tests.txt" || true
+  perl -e '
+    my ($changed, $tests, $manifest) = @ARGV;
+    sub stem { my @s = split m{/}, $_[0]; my $b = lc pop @s; $b =~ s/\..*$//; $b =~ s/(?:[_-](?:test|tests|spec|e2e))+$//; $b }
+    my (%keep, %stems);
+    open(my $c, "<", $changed) or die; while (<$c>) { chomp; next if $_ eq ""; $keep{$_} = 1; $stems{stem($_)} = 1 }
+    open(my $t, "<", $tests) or die; while (<$t>) { chomp; $keep{$_} = 1 if $stems{stem($_)} }
+    open(my $m, "<", $manifest) or die;
+    while (<$m>) { my @f = split /\t/, $_, 3; my $p = $f[2]; chomp $p; print if $keep{$p} }
+  ' "$WORK/changed-since.txt" "$WORK/pr-tests.txt" "$WORK/manifest-all.tsv" > "$WORK/manifest.tsv"
+  if [ ! -s "$WORK/manifest.tsv" ]; then
+    emit "${C_RED}[cgw] The commits since the rejection change no reviewable file; still rejected.${C_RESET}"
+    exit 1
+  fi
+  emit "[cgw] Re-run $RERUN of $PR_REVIEW_MAX_RERUNS: reviewing $(grep -c . "$WORK/manifest.tsv" | tr -d ' ') file(s) changed since $PREV_HEAD, plus their tests."
+elif [ "$RERUN" -gt 0 ]; then
+  emit "[cgw] Re-run $RERUN of $PR_REVIEW_MAX_RERUNS (--full): reviewing the whole PR."
+fi
 
 # Pack: one part if it all fits; else group by stem (login.ts with login.test.ts;
 # generic names like index.ts keyed with their directory), first fit, a file
@@ -170,7 +257,7 @@ fi
 
 manifest_section() {
   printf '%s\n' "=== FILES CHANGED BY THIS PR (manifest; bytes of diff) ==="
-  awk -F'\t' '{ printf "  - %s (%s bytes)\n", $3, $2 }' "$WORK/manifest.tsv" | neutralise_at
+  awk -F'\t' '{ printf "  - %s (%s bytes)\n", $3, $2 }' "$WORK/manifest-all.tsv" | neutralise_at
   printf '\n'
 }
 
@@ -199,6 +286,13 @@ while [ "$k" -le "$NPARTS" ]; do
     if [ "$NPARTS" -gt 1 ]; then
       printf '%s\n' "=== THIS IS PART $k OF $NPARTS ==="
       printf '%s\n' "The PR is too large for one prompt, so you are reviewing part $k of $NPARTS. Files listed in the manifest but not shown in this part exist in the PR. Do not reject for a missing test, caller or definition that the manifest shows is in the PR; add a '- NOTE:' instead. Reject only for problems visible in the files shown."
+      printf '\n'
+    fi
+    if [ "$RERUN" -gt 0 ]; then
+      printf '%s\n' "=== RE-RUN $RERUN OF $PR_REVIEW_MAX_RERUNS AFTER A REJECTION ==="
+      printf '%s\n' "An earlier review of this PR rejected it with the findings below. The author has since changed some files. You see only the files changed since that review, plus their tests (other PR files are in the manifest and were already reviewed). Check whether each earlier finding is fixed, and look for new problems in the files shown. Do not reject for an earlier finding about a file not shown unless the files shown prove it still holds."
+      printf '\n'
+      if [ -s "$STATE.findings" ]; then neutralise_at < "$STATE.findings"; else printf '%s\n' "(earlier findings not available)"; fi
       printf '\n'
     fi
     manifest_section
@@ -235,10 +329,28 @@ grep -q $'\tREJECTED\t' "$RESULTS" && OVERALL="REJECTED"
 if grep -q $'\tNOT REVIEWED\t' "$RESULTS" || [ -s "$WORK/oversize.txt" ]; then
   [ "$OVERALL" = REJECTED ] || OVERALL="NOT REVIEWED"
 fi
+# Remember a rejection (for the next run's re-run scope and count); forget the
+# branch's state once the PR is approved. NOT REVIEWED leaves the state as it was.
+case "$OVERALL" in
+  APPROVED) rm -f "$STATE" "$STATE.findings" ;;
+  REJECTED)
+    printf 'head\t%s\nreruns\t%s\nbase\t%s\n' "$HEAD_SHA" "$RERUN" "$BASE" > "$STATE"
+    : > "$STATE.findings"
+    while IFS=$'\t' read -r k status why; do
+      [ "$status" = REJECTED ] && grep -viE '^[[:space:]]*STATUS:' "$WORK/part-$k.out" | grep -v '^[[:space:]]*$' >> "$STATE.findings"
+    done < "$RESULTS"
+    ;;
+esac
 {
   printf '# PR review: %s\n\n' "$OVERALL"
   printf -- '- Branch head: `%s`, against `%s` (merge base `%s`)\n' "$HEAD_SHA" "$BASE" "$MB"
-  printf -- '- Reviewer: %s (%s), %s part(s)\n\n' "$PR_REVIEW_CMD" "${GEMINI_MODEL:-CLI default model}" "$NPARTS"
+  printf -- '- Reviewer: %s (%s), %s part(s)\n' "$PR_REVIEW_CMD" "${GEMINI_MODEL:-CLI default model}" "$NPARTS"
+  printf -- '- Why reviewed: %s\n' "$GATE_NOTE"
+  if [ "$RERUN" -gt 0 ]; then printf -- '- Re-run %s of %s after a rejection\n' "$RERUN" "$PR_REVIEW_MAX_RERUNS"; fi
+  if [ "$OVERALL" = REJECTED ] && [ "$RERUN" -ge "$PR_REVIEW_MAX_RERUNS" ]; then
+    printf -- '- **Re-run limit reached: this goes to the user.**\n'
+  fi
+  printf '\n' 
   while IFS=$'\t' read -r k status why; do
     printf '## Part %s of %s: %s\n\n' "$k" "$NPARTS" "$status"
     [ -n "$why" ] && printf 'Not reviewed: %s\n\n' "$why"
