@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Test stub for gh: logs and succeeds.
+printf 'gh %s\n' "$*" >> "${STUB_DIR:?}/calls.log"
+exit 0

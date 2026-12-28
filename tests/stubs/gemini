@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Test stub for the gemini CLI. Call N replays $STUB_DIR/gemini.N (or
+# gemini.default): first line "<exit code> <sleep seconds>", the rest is stdout.
+# Default: an APPROVED reply. Every call is logged and its prompt saved.
+d="${STUB_DIR:?STUB_DIR not set}"
+n=$(( $(cat "$d/gemini.count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$d/gemini.count"
+printf 'gemini %s\n' "$*" >> "$d/calls.log"
+cat > "$d/gemini-prompt-$n.txt"
+f="$d/gemini.$n"; [ -f "$f" ] || f="$d/gemini.default"
+if [ -f "$f" ]; then
+  read -r rc slp < "$f"
+  [ "${slp:-0}" != 0 ] && sleep "$slp"
+  tail -n +2 "$f"
+  exit "${rc:-0}"
+fi
+printf '%s\n' "STATUS: APPROVED" "- [in diff] stub gemini reviewed the change"

@@ -2,260 +2,198 @@
 #
 # claude-gemini-workflow pre-commit review gate
 # ---------------------------------------------
-# Runs a reviewer CLI over the staged diff. If the reviewer replies
+# Runs the reviewer over the staged diff. If the reviewer replies
 # "STATUS: REJECTED" (and REVIEW_MODE=block), the commit is aborted and the
 # feedback is printed for you (or the Claude agent) to act on.
 #
-# Bypass in an emergency:  git commit --no-verify
+# Who reviews (see README, "Which reviewer runs when"):
+#   * REVIEWER_CHAIN unset: REVIEWER_CMD (default gemini) reviews every commit.
+#   * REVIEWER_CHAIN="codex gemini" (opt-in): Codex reviews; Gemini only when the
+#     Codex (ChatGPT plan) usage limit is reached. Docs-only commits are skipped
+#     (steering files such as GEMINI.md never count as docs).
+#
+# Fails CLOSED: a missing reviewer, an error, a timeout or a reply without a
+# clear STATUS blocks the commit. Only Codex's usage limit falls back.
+#
+# Bypass: git commit --no-verify -- only when the user says so for that commit.
 #
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# --- defaults (overridable by the repo-root config file) ---------------------
-REVIEWER_CMD="gemini"
-REVIEWER_MODEL=""   # empty -> use the reviewer CLI's own configured default
-REVIEW_MODE="block"
+# Helpers live beside the hook (installed into <git-common-dir>/hooks/cgw/ by
+# install.sh) or, for repos that track their hooks, in scripts/hooks/.
+cgw_helper() {
+  local d
+  for d in "$HOOK_DIR" "$HOOK_DIR/cgw" "$ROOT/scripts/hooks"; do
+    [ -f "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
+  done
+  return 1
+}
+CGW_LIB="$(cgw_helper lib.sh)" || {
+  echo "[cgw] lib.sh not found in $HOOK_DIR, $HOOK_DIR/cgw or $ROOT/scripts/hooks. Re-run install.sh. Commit BLOCKED." >&2
+  exit 1
+}
+# shellcheck disable=SC1090
+. "$CGW_LIB"
 
-CONF="$ROOT/.claude-gemini-workflow.conf"
+CONF="$(cgw_conf_path)"
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
+cgw_apply_defaults
+cgw_setup_output
 
-# --- collect the staged diff -------------------------------------------------
-SCRATCH="$ROOT/.git/claude-gemini-workflow"
+# In a linked worktree .git is a file, so use the real (per-worktree) git dir.
+SCRATCH="$(git rev-parse --absolute-git-dir)/claude-gemini-workflow"
 mkdir -p "$SCRATCH"
+trap cgw_cleanup EXIT
+
 DIFF_FILE="$SCRATCH/staged.diff"
 WITHHELD_FILE="$SCRATCH/withheld.txt"
+DELETED_FILE="$SCRATCH/deleted.txt"
+PATHS_FILE="$SCRATCH/staged-paths.txt"
+CONTEXT_FILE="$SCRATCH/referenced.txt"
+PROMPT_FILE="$SCRATCH/prompt.txt"
+CGW_GEMINI_SETTINGS="$SCRATCH/reviewer-settings.json"
 
-# Generated and vendored files are withheld from the review. No reviewer can
-# meaningfully assess a 300KB lockfile, and paying a multi-minute review for one
-# on every dependency bump is how `--no-verify` becomes a habit.
-#
-# Patterns are git pathspec globs WITHOUT the `:(exclude,glob)` prefix, which is
-# added below. A project can extend or replace this list from the config file;
-# see REVIEW_EXCLUDE_EXTRA / REVIEW_EXCLUDE in workflow.config.example.sh.
-#
-# On `apps/*/migrations/**`: framework-generated migrations (Payload, Prisma and
-# similar scaffold them into the app directory) are noise. Do NOT generalize this
-# to `**/migrations/**`. Hand written schema migrations are among the most
-# important files a reviewer can see: they carry the constraints, triggers and
-# invariants that application code depends on and cannot restate. Excluding them
-# would blind the gate to exactly the changes that most need a second pair of
-# eyes. Keep generated-migration patterns anchored to the directory the
-# generator owns.
-REVIEW_EXCLUDE_DEFAULT=(
-  '**/pnpm-lock.yaml'
-  '**/package-lock.json'
-  '**/yarn.lock'
-  '**/bun.lockb'
-  '**/node_modules/**'
-  '**/.next/**'
-  'apps/*/migrations/**'
-)
-
-# REVIEW_EXCLUDE replaces the defaults; REVIEW_EXCLUDE_EXTRA adds to them.
-# Both are optional, and both come from the config file sourced above.
-#
-# `declare -p` rather than ${REVIEW_EXCLUDE+set} on purpose: bash 3.2, still the
-# system bash on macOS, resolves ${arr+set} against element 0, so an explicitly
-# empty REVIEW_EXCLUDE=() would read as unset and silently get the defaults back.
-# Declared-but-empty has to mean "review everything".
-if declare -p REVIEW_EXCLUDE >/dev/null 2>&1; then
-  REVIEW_PATTERNS=( ${REVIEW_EXCLUDE[@]+"${REVIEW_EXCLUDE[@]}"} )
-else
-  REVIEW_PATTERNS=( "${REVIEW_EXCLUDE_DEFAULT[@]}" )
-fi
-REVIEW_PATTERNS+=( ${REVIEW_EXCLUDE_EXTRA[@]+"${REVIEW_EXCLUDE_EXTRA[@]}"} )
-
-# Guarded expansion throughout: an empty array under `set -u` is an error on
-# bash 3.2, and an empty exclusion list is a legitimate configuration.
-EXCLUDES=()
-for pattern in ${REVIEW_PATTERNS[@]+"${REVIEW_PATTERNS[@]}"}; do
-  EXCLUDES+=( ":(exclude,glob)$pattern" )
-done
+# --- collect the staged change -----------------------------------------------
+# Generated and vendored files are withheld (see cgw_build_excludes).
+cgw_build_excludes
 
 git diff --cached --diff-filter=ACMR -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$DIFF_FILE"
+git diff --cached --name-only --diff-filter=D -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$DELETED_FILE"
+# Every path the commit touches, both sides of a rename.
+git diff --cached --name-only --no-renames > "$PATHS_FILE"
 
-# Record what was withheld so the reviewer can be TOLD, rather than silently
-# handed a partial change it may read as an omission by the author.
+# What was withheld, deletions included, so the reviewer can be TOLD rather than
+# handed a partial change it may read as an omission.
 comm -23 \
-  <(git diff --cached --name-only --diff-filter=ACMR | sort) \
-  <(git diff --cached --name-only --diff-filter=ACMR -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} | sort) \
+  <(git diff --cached --name-only --diff-filter=ACMRD | sort) \
+  <(git diff --cached --name-only --diff-filter=ACMRD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} | sort) \
   > "$WITHHELD_FILE" || true
 
-# Nothing substantive staged -> allow. A commit of nothing but generated files
-# (a lockfile bump, a regenerated migration) says so and skips the reviewer
-# entirely rather than sending it an empty diff.
-if [ ! -s "$DIFF_FILE" ]; then
+# Nothing substantive staged: no hand written content and no hand written
+# deletion. A commit of only generated files says so and skips the reviewer.
+if [ ! -s "$DIFF_FILE" ] && [ ! -s "$DELETED_FILE" ]; then
   if [ -s "$WITHHELD_FILE" ]; then
     N="$(wc -l < "$WITHHELD_FILE" | tr -d ' ')"
-    echo "[cgw] only generated files staged ($N withheld), nothing to review." >&2
+    emit "[cgw] only generated files staged ($N withheld), nothing to review."
   fi
   exit 0
 fi
 
-# --- graceful degradation if the reviewer isn't installed --------------------
-if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
-  echo "[cgw] reviewer '$REVIEWER_CMD' not found on PATH, skipping review." >&2
+# --- docs-only commits (Codex chains only, by default) -------------------------
+if [ "$REVIEW_SKIP_DOCS_ONLY" = 1 ] && cgw_is_docs_only "$PATHS_FILE"; then
+  N="$(grep -c . "$PATHS_FILE" | tr -d ' ')"
+  emit "[cgw] docs-only commit ($N files): no commit review."
   exit 0
 fi
 
-# --- neutralise at-expansion ------------------------------------------------
-# The reviewer CLI expands @-prefixed tokens into file paths BEFORE the model
-# sees the prompt, so a diff containing `@media`, `@/lib/thing` or `@scope/pkg`
-# arrives corrupted and the review is of text that was never written.
-#
-# Observed, by asking the CLI to echo a line back verbatim:
-#   [^@\s]                   ->  [^ @docs/toolchain-decisions.md]
-#   @media (min-width: 768px) ->  @apps/web/src/collections/Media.ts (min-width: 768px)
-#
-# The reviewer then reports, honestly and confidently, that the regex and the
-# CSS are broken. Both were fine. It also explains reviews that hang: an
-# expanded token can pull whole files into the prompt.
-#
-# A word joiner after each @ stops the token matching and is invisible to the
-# model, which still reads @media as @media. Verified with the same echo-back.
-neutralise_at() {
-  perl -CSD -pe 's/@/@\x{2060}/g'
-}
+# --- a commit that only deletes files is reviewed on what it removes ----------
+DIFF_LABEL="=== STAGED DIFF ==="
+if [ ! -s "$DIFF_FILE" ]; then
+  git diff --cached --diff-filter=D -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$SCRATCH/deleted.diff"
+  DIFF_LABEL="=== STAGED DIFF (this commit only deletes files; the removed content follows) ==="
+  if [ "$(wc -c < "$SCRATCH/deleted.diff" | tr -d ' ')" -le "$REVIEW_CONTEXT_MAX_BYTES" ]; then
+    cp "$SCRATCH/deleted.diff" "$DIFF_FILE"
+  else
+    { printf '%s\n' "(content omitted for size: over REVIEW_CONTEXT_MAX_BYTES=$REVIEW_CONTEXT_MAX_BYTES)"
+      sed 's/^/deleted: /' "$DELETED_FILE"; } > "$DIFF_FILE"
+  fi
+fi
+
+# --- files the diff references but does not contain ---------------------------
+# The reviewer has no tools, so a change that calls into a file outside the diff
+# gets that file as read-only context. If the helper is missing or errors, the
+# commit is blocked: a prompt we could not build is not reviewed.
+: > "$CONTEXT_FILE"
+if [ "$REVIEW_REFERENCED_FILES" = 1 ]; then
+  REFERENCED_HELPER="$(cgw_helper referenced-files.sh)" || cgw_block "HELPER MISSING, commit BLOCKED" \
+    "referenced-files.sh not found in $HOOK_DIR, $HOOK_DIR/cgw or $ROOT/scripts/hooks." \
+    "Re-run install.sh, or set REVIEW_REFERENCED_FILES=0 in .claude-gemini-workflow.conf."
+  bash "$REFERENCED_HELPER" \
+    --max-bytes "$REVIEW_CONTEXT_MAX_BYTES" \
+    --max-file-bytes "$REVIEW_CONTEXT_MAX_FILE_BYTES" \
+    -- ${REVIEW_PATTERNS[@]+"${REVIEW_PATTERNS[@]}"} < "$DIFF_FILE" > "$CONTEXT_FILE" \
+    || cgw_block "CONTEXT FAILED, commit BLOCKED" "$REFERENCED_HELPER failed, so the review prompt could not be built."
+fi
+
+# --- prerequisites --------------------------------------------------------------
+cgw_find_timeout || cgw_block "NO timeout(1), commit BLOCKED" \
+  "No timeout or gtimeout found, so the reviewer cannot be time-limited." \
+  "macOS before 26: brew install coreutils (provides gtimeout)."
+if [ "$CGW_HAS_CODEX" = 1 ]; then
+  CGW_CODEX_EVENTS="$(cgw_helper codex-events.py)" || cgw_block "HELPER MISSING, commit BLOCKED" \
+    "codex-events.py not found beside the hook. Re-run install.sh."
+  CGW_CODEX_LIMITS="$(cgw_helper codex-limits.py)" || cgw_block "HELPER MISSING, commit BLOCKED" \
+    "codex-limits.py not found beside the hook. Re-run install.sh."
+fi
+cgw_write_gemini_settings "$CGW_GEMINI_SETTINGS"
 
 # --- build the review prompt -------------------------------------------------
-# Assembled into a file (not a shell var) so large diffs never hit argv limits
-# and no quoting in GEMINI.md / the diff can break the script.
-PROMPT_FILE="$SCRATCH/prompt.txt"
+# Assembled into a file so large diffs never hit argv limits and no quoting in
+# GEMINI.md or the diff can break the script.
 {
   printf '%s\n' "You are the INDEPENDENT pre-commit reviewer for this repository -- a second, fresh pass whose job is to catch what the change's author normalized or overlooked. You see ONLY the staged diff below (no whole-repo context), so do NOT attempt architecture review -- judge only what the diff itself shows, against the project standards."
-  printf '%s\n' ""
-  printf '%s\n' "Respond with EXACTLY one of these on the FIRST line:"
-  printf '%s\n' "  STATUS: APPROVED"
-  printf '%s\n' "  STATUS: REJECTED"
-  printf '%s\n' "After the STATUS line, ALWAYS list -- as separate bulleted lines each starting with '- ' -- the specific things you verified in this diff (e.g. files, functions, migrations, behaviors); give 2-5 bullets. This proves you engaged, and applies to APPROVED as much as REJECTED. Never approve without listing what you verified."
-  printf '%s\n' "If REJECTED, each bullet should name the problem and end with a concise, actionable, file-anchored fix. Reject only for: correctness regressions introduced by this change, security issues in the changed lines, broken contracts (signatures, callers/callees, schemas) visible in the diff, or changed behavior with no corresponding test -- never for style nitpicks."
-  printf '%s\n' ""
-  if [ -s "$WITHHELD_FILE" ]; then
-    printf '%s\n' "=== FILES WITHHELD FROM THE DIFF BELOW ==="
-    printf '%s\n' "The files listed here ARE part of this commit, but their contents were deliberately withheld from the diff because they are generated or vendored rather than hand written: lockfiles, dependency trees, build output, and generated migration files. A reviewer cannot meaningfully assess them and reviewing them wastes the gate's time."
-    printf '%s\n' "Do NOT treat their absence as an omission by the author, do NOT ask to see them, and do NOT reject the change because they are missing. If a hand written change below implies one of them should have changed too, you may say so in a bullet, but judge only the hand written changes."
-    printf '%s\n' ""
-    sed 's/^/  - /' "$WITHHELD_FILE" | neutralise_at
-    printf '%s\n' ""
-  fi
+  printf '%s\n' "You have NO tools: do not attempt any tool or function call (no file reads, shell, or search). Judge with what is given here. When the diff uses a file it does not change, that file may follow the diff under REFERENCED FILES as read-only context."
+  printf '\n'
+  cgw_rubric
+  printf '\n'
+  cgw_sensitive_hints "$PATHS_FILE"
+  cgw_withheld_section "$WITHHELD_FILE"
+  cgw_deleted_section "$DELETED_FILE"
   printf '%s\n' "=== PROJECT STANDARDS (GEMINI.md) ==="
   if [ -f "$ROOT/GEMINI.md" ]; then neutralise_at < "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
-  printf '%s\n' ""
-  printf '%s\n' "=== STAGED DIFF ==="
+  printf '\n'
+  printf '%s\n' "$DIFF_LABEL"
   neutralise_at < "$DIFF_FILE"
+  if [ -s "$CONTEXT_FILE" ]; then
+    printf '\n'
+    neutralise_at < "$CONTEXT_FILE"
+  fi
 } > "$PROMPT_FILE"
 
-# Only pass -m when a model is pinned; otherwise let the CLI use its own default.
-MODEL_ARGS=()
-[ -n "$REVIEWER_MODEL" ] && MODEL_ARGS=(-m "$REVIEWER_MODEL")
+CGW_REVIEW_NOTE=""
+[ -s "$WITHHELD_FILE" ] && CGW_REVIEW_NOTE=" ($(wc -l < "$WITHHELD_FILE" | tr -d ' ') generated file(s) withheld)"
 
-WITHHELD_NOTE=""
-[ -s "$WITHHELD_FILE" ] && WITHHELD_NOTE=" ($(wc -l < "$WITHHELD_FILE" | tr -d ' ') generated file(s) withheld)"
+# --- review ----------------------------------------------------------------------
+cgw_review_chain "$PROMPT_FILE" "$SCRATCH" "commit"
+VERDICT="$(cgw_verdict "$CGW_VERDICT_FILE")"
+[ -n "$CGW_LIMIT_NOTE" ] && CGW_REVIEWER="$CGW_REVIEWER, after: $CGW_LIMIT_NOTE"
 
-if [ -n "$REVIEWER_MODEL" ]; then
-  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD ($REVIEWER_MODEL)...$WITHHELD_NOTE" >&2
-else
-  echo "[cgw] Reviewing staged changes with $REVIEWER_CMD (CLI default model)...$WITHHELD_NOTE" >&2
-fi
-
-# --- output helpers ----------------------------------------------------------
-# Color only when stderr is an interactive terminal; plain text when the output
-# is captured (e.g. by the Claude agent) so no escape codes leak into logs.
-if [ -t 2 ]; then
-  C_GREEN=$'\033[32m'; C_RED=$'\033[31m'; C_YELLOW=$'\033[33m'
-  C_BOLD=$'\033[1m';   C_RESET=$'\033[0m'
-else
-  C_GREEN=""; C_RED=""; C_YELLOW=""; C_BOLD=""; C_RESET=""
-fi
-RULE="────────────────────────────────────────────"
-
-emit() { printf '%s\n' "$1" >&2; }
-
-# Feed the prompt via stdin (robust for large diffs vs. argv length limits).
-# Capture stdout (the verdict) and stderr SEPARATELY: reviewer CLIs print
-# incidental diagnostics to stderr (e.g. "Ripgrep is not available...") that must
-# not pollute the parsed verdict bullets. stderr is surfaced only on failure.
-# If the reviewer invocation itself errors, fail open (allow the commit) but say
-# so LOUDLY: an unreviewed commit must never look like a real pass.
-# Guarded array expansion: safe when MODEL_ARGS is empty under `set -u` on bash 3.2 (macOS).
-ERR_FILE="$SCRATCH/review.err"
-if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PROMPT_FILE" 2>"$ERR_FILE")"; then
-  emit ""
-  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD} ⚠ REVIEW DID NOT RUN, commit allowed (UNREVIEWED)${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  [ -n "$REVIEW_OUTPUT" ] && emit "$REVIEW_OUTPUT"
-  ERR_TEXT="$(cat "$ERR_FILE" 2>/dev/null || true)"
-  emit "$ERR_TEXT"
-  emit ""
-  # Point at the ACTUAL cause. The workspace-trust hint is the fallback, not the
-  # default guess: in practice an auth failure is just as common and reads nothing
-  # like a trust problem.
-  if printf '%s' "$ERR_TEXT" | grep -qiE 'API_KEY_INVALID|API key not valid'; then
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. The reviewer's API"
-    emit "      key was rejected. Check the GEMINI_API_KEY environment variable. (Keys with the newer"
-    emit "      'AQ.' prefix are valid; a freshly created key can take a few minutes to propagate.)${C_RESET}"
-  elif printf '%s' "$ERR_TEXT" | grep -qiE 'UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED'; then
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. The reviewer is not"
-    emit "      authenticated or is sending a stale credential. Re-run the reviewer CLI interactively"
-    emit "      and re-select the auth method.${C_RESET}"
-  else
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this commit was NOT reviewed. Common cause: Gemini"
-    emit "      needs to trust this folder. Add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
-    emit "      .claude-gemini-workflow.conf, or run 'gemini' here once to trust it.${C_RESET}"
-  fi
-  emit ""
-  exit 0
-fi
-
-# --- render the verdict ------------------------------------------------------
-# Everything the reviewer said except the STATUS line, blank lines dropped.
-DETAIL="$(printf '%s\n' "$REVIEW_OUTPUT" | grep -viE '^[[:space:]]*STATUS:' | grep -v '^[[:space:]]*$' || true)"
-
-# --- gate --------------------------------------------------------------------
-if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
-  emit ""
-  emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_RED}${C_BOLD} ✗ REVIEW FAILED, issues found${C_RESET}"
-  emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  if [ -n "$DETAIL" ]; then
-    printf '%s\n' "$DETAIL" | while IFS= read -r line; do
-      clean="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//')"
-      emit "${C_RED} ✗${C_RESET} ${clean}"
-    done
-  else
-    emit "${C_RED} ✗${C_RESET} (no detail provided)"
-  fi
-  emit ""
-  if [ "$REVIEW_MODE" = "block" ]; then
-    emit "${C_RED}[cgw] Commit blocked. Fix the issues above, then re-commit, or bypass with: git commit --no-verify${C_RESET}"
-    exit 1
-  else
+case "$VERDICT" in
+  REJECTED)
+    emit ""
+    emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
+    emit "${C_RED}${C_BOLD} ✗ REVIEW FAILED, issues found (${CGW_REVIEWER})${C_RESET}"
+    emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
+    cgw_render_bullets REJECTED "$CGW_VERDICT_FILE"
+    emit ""
+    cgw_has_outside_diff "$CGW_VERDICT_FILE" && cgw_outside_diff_message
+    if [ "$REVIEW_MODE" = "block" ]; then
+      emit "${C_RED}[cgw] Commit blocked. Fix the issues above, then re-commit. If a finding is wrong, take it to"
+      emit "      the gate-arbiter; --no-verify only when the user says so for this commit.${C_RESET}"
+      exit 1
+    fi
     emit "${C_YELLOW}[cgw] warn mode, commit NOT blocked, but address the issues above.${C_RESET}"
     exit 0
-  fi
-elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; then
-  emit ""
-  emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_GREEN}${C_BOLD} ✓ REVIEW PASSED, commit allowed${C_RESET}"
-  emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
-  if [ -n "$DETAIL" ]; then
-    printf '%s\n' "$DETAIL" | while IFS= read -r line; do
-      clean="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//')"
-      emit "${C_GREEN} ✓${C_RESET} ${clean}"
-    done
-  else
-    emit "${C_GREEN} ✓${C_RESET} (no detail provided)"
-  fi
-  emit ""
-  exit 0
-else
-  # Unrecognized / malformed verdict: fail open but make it visible.
-  emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Review returned no clear STATUS, allowing commit.${C_RESET}"
-  emit "$REVIEW_OUTPUT"
-  emit ""
-  exit 0
-fi
+    ;;
+  APPROVED)
+    emit ""
+    emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
+    emit "${C_GREEN}${C_BOLD} ✓ REVIEW PASSED, commit allowed (${CGW_REVIEWER})${C_RESET}"
+    emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
+    cgw_render_bullets APPROVED "$CGW_VERDICT_FILE"
+    emit ""
+    exit 0
+    ;;
+  *)
+    # Only an explicit STATUS: APPROVED lets a commit through.
+    emit ""
+    emit "${C_RED}${C_BOLD} ✗ [cgw] Review returned no clear STATUS (APPROVED or REJECTED), commit BLOCKED (${CGW_REVIEWER}).${C_RESET}"
+    emit "$(cat "$CGW_VERDICT_FILE" 2>/dev/null || true)"
+    emit ""
+    exit 1
+    ;;
+esac
