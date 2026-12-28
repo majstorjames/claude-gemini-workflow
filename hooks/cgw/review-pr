@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+#
+# claude-gemini-workflow PR review
+# --------------------------------
+# One review of a branch's whole change before it is merged, by Gemini (or the
+# configured REVIEWER_CMD when Codex is not in the chain). Run it after the last
+# commit, before asking for the merge:
+#
+#   bash "$(git rev-parse --git-common-dir)/hooks/cgw/review-pr" [--base <ref>] [--comment]
+#
+#   --base <ref>  what the branch will merge into (default: PR_REVIEW_BASE, then
+#                 origin/HEAD, origin/main, origin/master, main, master)
+#   --comment     also post the summary on the branch's PR with `gh pr comment`.
+#                 Off by default: posting is outward-facing.
+#
+# A diff up to PR_REVIEW_PART_BYTES (default 400 KB) is reviewed in one prompt.
+# A bigger one is split into parts that keep related files together (a file and
+# its test share a part; a file is never split). The PR passes only if every
+# part is APPROVED. A part whose review fails or is unclear is retried once and
+# then reported NOT REVIEWED.
+#
+# Exit: 0 passed, 1 rejected, 2 not reviewed (or could not run).
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+cgw_helper() {
+  local d
+  for d in "$HOOK_DIR" "$HOOK_DIR/cgw" "$ROOT/scripts/hooks"; do
+    [ -f "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
+  done
+  return 1
+}
+CGW_LIB="$(cgw_helper lib.sh)" || { echo "[cgw] lib.sh not found beside review-pr. Re-run install.sh." >&2; exit 2; }
+# shellcheck disable=SC1090
+. "$CGW_LIB"
+CONF="$(cgw_conf_path)"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+cgw_apply_defaults
+cgw_setup_output
+
+PR_REVIEW_PART_BYTES="${PR_REVIEW_PART_BYTES:-400000}"
+PR_REVIEW_MAX_PART_BYTES="${PR_REVIEW_MAX_PART_BYTES:-1500000}"
+if [ -z "${PR_REVIEW_CMD:-}" ]; then
+  if [ "$CGW_HAS_CODEX" = 1 ]; then PR_REVIEW_CMD="gemini"; else PR_REVIEW_CMD="$REVIEWER_CMD"; fi
+fi
+
+not_reviewed() { emit "${C_RED}[cgw] PR review NOT RUN: $1${C_RESET}"; exit 2; }
+
+BASE_ARG=""; COMMENT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) [ $# -ge 2 ] || not_reviewed "--base needs a ref"; BASE_ARG="$2"; shift 2 ;;
+    --comment) COMMENT=1; shift ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) not_reviewed "unknown option $1 (supported: --base <ref>, --comment)" ;;
+  esac
+done
+
+# The referenced-files context is read from the index, so it must equal HEAD.
+git diff --cached --quiet || not_reviewed "the index has staged changes; commit or unstage them first (the review reads HEAD)."
+
+# --- base --------------------------------------------------------------------
+resolve_base() {
+  local cand
+  for cand in "$BASE_ARG" "${PR_REVIEW_BASE:-}" \
+              "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)" \
+              origin/main origin/master main master; do
+    [ -n "$cand" ] || continue
+    if git rev-parse --verify --quiet "$cand^{commit}" >/dev/null; then printf '%s\n' "$cand"; return 0; fi
+    # An explicit --base that does not resolve is an error, not a fall-through.
+    [ "$cand" = "$BASE_ARG" ] && return 1
+  done
+  return 1
+}
+BASE="$(resolve_base)" || not_reviewed "could not resolve the base branch; pass --base <ref>."
+MB="$(git merge-base "$BASE" HEAD)" || not_reviewed "no merge base between $BASE and HEAD."
+HEAD_SHA="$(git rev-parse HEAD)"
+[ "$MB" != "$HEAD_SHA" ] || { emit "[cgw] HEAD has no changes against $BASE; nothing to review."; exit 0; }
+
+SCRATCH="$(git rev-parse --absolute-git-dir)/claude-gemini-workflow"
+WORK="$SCRATCH/pr-review"
+rm -rf "$WORK"; mkdir -p "$WORK/chunks"
+CGW_GEMINI_SETTINGS="$WORK/reviewer-settings.json"
+SUMMARY="$SCRATCH/pr-review-$HEAD_SHA.md"
+cgw_find_timeout || not_reviewed "no timeout or gtimeout on PATH."
+command -v "$PR_REVIEW_CMD" >/dev/null 2>&1 || not_reviewed "reviewer '$PR_REVIEW_CMD' is not on PATH."
+cgw_write_gemini_settings "$CGW_GEMINI_SETTINGS"
+cgw_build_excludes
+
+# --- what changed ----------------------------------------------------------------
+git diff --name-only --no-renames "$MB" HEAD > "$WORK/paths.txt"
+git diff --name-only --diff-filter=D "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/deleted.txt"
+comm -23 \
+  <(git diff --name-only --diff-filter=ACMRD "$MB" HEAD | sort) \
+  <(git diff --name-only --diff-filter=ACMRD "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} | sort) \
+  > "$WORK/withheld.txt" || true
+git diff --diff-filter=ACMR "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/full.diff"
+if [ ! -s "$WORK/full.diff" ]; then
+  # A branch that only deletes files is reviewed on what it removes.
+  git diff --diff-filter=D "$MB" HEAD -- . ${EXCLUDES[@]+"${EXCLUDES[@]}"} > "$WORK/full.diff"
+fi
+[ -s "$WORK/full.diff" ] || { emit "[cgw] only generated files changed; nothing to review."; exit 0; }
+
+# --- split into per-file chunks, then pack them into parts ------------------------
+# chunks: one file per `diff --git` section. manifest: index<TAB>bytes<TAB>path.
+perl -e '
+  my ($dir) = @ARGV; my $n = -1; my ($fh, $path, %size, @order);
+  open(my $in, "<", "$dir/full.diff") or die;
+  while (my $l = <$in>) {
+    if ($l =~ m{^diff --git a/(.*) b/(.*)$}) {
+      close $fh if $fh; $n++; $path = $2; push @order, [$n, $path];
+      open($fh, ">", sprintf("%s/chunks/%05d", $dir, $n)) or die;
+    }
+    next unless $fh;
+    print $fh $l; $size{$n} += length($l);
+  }
+  close $fh if $fh;
+  open(my $m, ">", "$dir/manifest.tsv") or die;
+  print $m "$_->[0]\t$size{$_->[0]}\t$_->[1]\n" for @order;
+' "$WORK"
+
+# Pack: one part if it all fits; else group by stem (login.ts with login.test.ts;
+# generic names like index.ts keyed with their directory), first fit, a file
+# never split. parts.tsv: part<TAB>chunk-index ; oversize.txt: files over the cap.
+perl -e '
+  my ($dir, $cap, $max) = @ARGV;
+  my %generic = map { $_ => 1 } qw(index types mod main utils default);
+  my (@files, $total);
+  open(my $m, "<", "$dir/manifest.tsv") or die;
+  while (<$m>) { chomp; my ($i, $b, $p) = split /\t/, $_, 3; push @files, [$i, $b, $p]; $total += $b }
+  open(my $out, ">", "$dir/parts.tsv") or die;
+  open(my $over, ">", "$dir/oversize.txt") or die;
+  if ($total <= $cap) { print $out "1\t$_->[0]\n" for @files; exit 0 }
+  my (%group, @gorder);
+  for my $f (@files) {
+    my @seg = split m{/}, $f->[2];
+    my $base = lc pop @seg;
+    $base =~ s/\..*$//;                                     # login.test.ts -> login
+    $base =~ s/(?:[_-](?:test|tests|spec|e2e))+$//;          # login_test.go -> login
+    my $key = $generic{$base} ? (@seg ? $seg[-1] : "") . "/" . $base : $base;
+    push @gorder, $key unless $group{$key};
+    push @{$group{$key}}, $f;
+  }
+  my (@parts, @room);
+  my $place = sub {
+    my ($items, $bytes) = @_;
+    for my $k (0..$#parts) { if ($room[$k] >= $bytes) { push @{$parts[$k]}, @$items; $room[$k] -= $bytes; return } }
+    push @parts, [@$items]; push @room, $cap - $bytes;
+  };
+  for my $key (@gorder) {
+    my @g = @{$group{$key}}; my $gb = 0; $gb += $_->[1] for @g;
+    if ($gb <= $cap) { $place->(\@g, $gb); next }
+    if ($gb <= $max) { push @parts, [@g]; push @room, 0; next }
+    for my $f (@g) {
+      if ($f->[1] > $max) { print $over "$f->[2] ($f->[1] bytes)\n"; next }
+      if ($f->[1] > $cap) { push @parts, [$f]; push @room, 0; next }
+      $place->([$f], $f->[1]);
+    }
+  }
+  for my $k (0..$#parts) { print $out ($k + 1) . "\t$_->[0]\n" for sort { $a->[0] <=> $b->[0] } @{$parts[$k]} }
+' "$WORK" "$PR_REVIEW_PART_BYTES" "$PR_REVIEW_MAX_PART_BYTES"
+
+NPARTS="$(cut -f1 "$WORK/parts.tsv" | sort -un | tail -1)"; NPARTS="${NPARTS:-0}"
+REFERENCED_HELPER=""
+if [ "$REVIEW_REFERENCED_FILES" = 1 ]; then
+  REFERENCED_HELPER="$(cgw_helper referenced-files.sh)" || not_reviewed "referenced-files.sh not found beside review-pr."
+fi
+
+manifest_section() {
+  printf '%s\n' "=== FILES CHANGED BY THIS PR (manifest; bytes of diff) ==="
+  awk -F'\t' '{ printf "  - %s (%s bytes)\n", $3, $2 }' "$WORK/manifest.tsv" | neutralise_at
+  printf '\n'
+}
+
+# --- review each part --------------------------------------------------------------
+RESULTS="$WORK/results.tsv"; : > "$RESULTS"
+k=1
+while [ "$k" -le "$NPARTS" ]; do
+  PART_DIFF="$WORK/part-$k.diff"; : > "$PART_DIFF"
+  awk -F'\t' -v p="$k" '$1 == p { print $2 }' "$WORK/parts.tsv" | while IFS= read -r idx; do
+    cat "$WORK/chunks/$(printf '%05d' "$idx")" >> "$PART_DIFF"
+  done
+  CONTEXT="$WORK/part-$k.context"; : > "$CONTEXT"
+  if [ -n "$REFERENCED_HELPER" ]; then
+    bash "$REFERENCED_HELPER" --max-bytes "$REVIEW_CONTEXT_MAX_BYTES" \
+      --max-file-bytes "$REVIEW_CONTEXT_MAX_FILE_BYTES" \
+      -- ${REVIEW_PATTERNS[@]+"${REVIEW_PATTERNS[@]}"} < "$PART_DIFF" > "$CONTEXT" \
+      || not_reviewed "referenced-files.sh failed on part $k."
+  fi
+  PROMPT="$WORK/part-$k.prompt"
+  {
+    printf '%s\n' "You are the INDEPENDENT pull-request reviewer for this repository: one review of a branch's whole change before it is merged, after each commit already passed a per-commit review. Look for what per-commit review misses: problems that only show across commits, contracts broken between files, missing pieces, and anything wrong in documentation-only commits (which skip the commit review)."
+    printf '%s\n' "You have NO tools: do not attempt any tool or function call. Judge with what is given here."
+    printf '\n'
+    cgw_rubric
+    printf '\n'
+    if [ "$NPARTS" -gt 1 ]; then
+      printf '%s\n' "=== THIS IS PART $k OF $NPARTS ==="
+      printf '%s\n' "The PR is too large for one prompt, so you are reviewing part $k of $NPARTS. Files listed in the manifest but not shown in this part exist in the PR. Do not reject for a missing test, caller or definition that the manifest shows is in the PR; add a '- NOTE:' instead. Reject only for problems visible in the files shown."
+      printf '\n'
+    fi
+    manifest_section
+    cgw_sensitive_hints "$WORK/paths.txt"
+    cgw_withheld_section "$WORK/withheld.txt"
+    cgw_deleted_section "$WORK/deleted.txt"
+    printf '%s\n' "=== PROJECT STANDARDS (GEMINI.md) ==="
+    if [ -f "$ROOT/GEMINI.md" ]; then neutralise_at < "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
+    printf '\n'
+    printf '%s\n' "=== PR DIFF (part $k of $NPARTS, against $BASE) ==="
+    neutralise_at < "$PART_DIFF"
+    if [ -s "$CONTEXT" ]; then printf '\n'; neutralise_at < "$CONTEXT"; fi
+  } > "$PROMPT"
+
+  STATUS="NOT REVIEWED"; WHY=""
+  for attempt in 1 2; do
+    emit "[cgw] PR review part $k/$NPARTS with $PR_REVIEW_CMD (${GEMINI_MODEL:-CLI default model}), attempt $attempt..."
+    rc=0
+    cgw_run_cli "$PR_REVIEW_CMD" "$GEMINI_MODEL" "$PROMPT" "$WORK/part-$k.out" "$WORK/part-$k.err" \
+      "$REVIEW_TIMEOUT_SECONDS" || rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then WHY="timed out after ${REVIEW_TIMEOUT_SECONDS}s"; continue; fi
+    if [ "$rc" -ne 0 ]; then WHY="reviewer exited $rc: $(tail -1 "$WORK/part-$k.err" 2>/dev/null || true)"; continue; fi
+    V="$(cgw_verdict "$WORK/part-$k.out")"
+    if [ "$V" = UNCLEAR ]; then WHY="reply had no clear STATUS"; continue; fi
+    STATUS="$V"; WHY=""; break
+  done
+  printf '%s\t%s\t%s\n' "$k" "$STATUS" "$WHY" >> "$RESULTS"
+  k=$((k + 1))
+done
+
+# --- summary -------------------------------------------------------------------------
+OVERALL="APPROVED"
+grep -q $'\tREJECTED\t' "$RESULTS" && OVERALL="REJECTED"
+if grep -q $'\tNOT REVIEWED\t' "$RESULTS" || [ -s "$WORK/oversize.txt" ]; then
+  [ "$OVERALL" = REJECTED ] || OVERALL="NOT REVIEWED"
+fi
+{
+  printf '# PR review: %s\n\n' "$OVERALL"
+  printf -- '- Branch head: `%s`, against `%s` (merge base `%s`)\n' "$HEAD_SHA" "$BASE" "$MB"
+  printf -- '- Reviewer: %s (%s), %s part(s)\n\n' "$PR_REVIEW_CMD" "${GEMINI_MODEL:-CLI default model}" "$NPARTS"
+  while IFS=$'\t' read -r k status why; do
+    printf '## Part %s of %s: %s\n\n' "$k" "$NPARTS" "$status"
+    [ -n "$why" ] && printf 'Not reviewed: %s\n\n' "$why"
+    if [ "$status" != "NOT REVIEWED" ]; then
+      grep -viE '^[[:space:]]*STATUS:' "$WORK/part-$k.out" | grep -v '^[[:space:]]*$' || true
+      printf '\n'
+    fi
+  done < "$RESULTS"
+  if [ -s "$WORK/oversize.txt" ]; then
+    printf '## Not reviewed for size (over PR_REVIEW_MAX_PART_BYTES=%s)\n\n' "$PR_REVIEW_MAX_PART_BYTES"
+    sed 's/^/- /' "$WORK/oversize.txt"
+    printf '\nThe user decides whether these merge unreviewed.\n'
+  fi
+} > "$SUMMARY"
+
+emit ""
+case "$OVERALL" in
+  APPROVED) emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"; emit "${C_GREEN}${C_BOLD} ✓ PR REVIEW PASSED ($NPARTS part(s))${C_RESET}"; emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}" ;;
+  REJECTED) emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"; emit "${C_RED}${C_BOLD} ✗ PR REVIEW FAILED, issues found${C_RESET}"; emit "${C_RED}${C_BOLD}${RULE}${C_RESET}" ;;
+  *) emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"; emit "${C_RED}${C_BOLD} ✗ PR NOT FULLY REVIEWED${C_RESET}"; emit "${C_RED}${C_BOLD}${RULE}${C_RESET}" ;;
+esac
+cat "$SUMMARY" >&2
+emit ""
+emit "[cgw] Summary saved to $SUMMARY"
+grep -qiE '\[outside[ -]diff\]' "$SUMMARY" && cgw_outside_diff_message
+
+if [ "$COMMENT" = 1 ]; then
+  if command -v gh >/dev/null 2>&1 && gh pr comment --body-file "$SUMMARY" >/dev/null; then
+    emit "[cgw] Posted the summary on the PR."
+  else
+    emit "${C_YELLOW}[cgw] Could not post the summary with gh; it is saved locally.${C_RESET}"
+  fi
+fi
+
+case "$OVERALL" in APPROVED) exit 0 ;; REJECTED) exit 1 ;; *) exit 2 ;; esac

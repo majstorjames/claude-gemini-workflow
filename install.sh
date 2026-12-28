@@ -40,6 +40,24 @@ if [ -f "$DISABLE_SENTINEL" ]; then
   exit 0
 fi
 
+# 0) hard prerequisites, checked before anything is touched. The hooks fail
+#    closed without them, so installing them anyway would only block commits.
+MISSING_TOOLS=""
+command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 \
+  || MISSING_TOOLS="$MISSING_TOOLS timeout(1) (older macOS: brew install coreutils, which provides gtimeout)"
+command -v perl >/dev/null 2>&1 || MISSING_TOOLS="$MISSING_TOOLS; perl"
+command -v jq >/dev/null 2>&1 || MISSING_TOOLS="$MISSING_TOOLS; jq (macOS: brew install jq)"
+MISSING_TOOLS="${MISSING_TOOLS#; }"; MISSING_TOOLS="${MISSING_TOOLS# }"
+if [ -n "$MISSING_TOOLS" ]; then
+  echo "Error: missing required tools: $MISSING_TOOLS" >&2
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "(dry run continues so you can see what would change; a real install stops here)" >&2
+  else
+    echo "Install them and re-run. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+
 START_MARK="<!-- claude-gemini-workflow:start -->"
 END_MARK="<!-- claude-gemini-workflow:end -->"
 
@@ -156,11 +174,22 @@ else
   echo "  created decisions.md"
 fi
 
-# 3) pre-commit hook
-HOOK="$ROOT/.git/hooks/pre-commit"
+# 3) pre-commit hook and its helpers. Installed into the COMMON git dir, so
+#    every linked worktree uses the same hook and finds the helpers beside it
+#    (in hooks/cgw/): lib.sh, referenced-files.sh, the Codex helpers and the PR
+#    review script.
+GIT_COMMON_DIR="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
+HOOK="$GIT_COMMON_DIR/hooks/pre-commit"
+CGW_DIR="$GIT_COMMON_DIR/hooks/cgw"
 if [ "$DRY_RUN" = 1 ]; then
-  echo "  would install .git/hooks/pre-commit"
+  echo "  would install .git/hooks/pre-commit and its helpers in .git/hooks/cgw/"
 else
+  mkdir -p "$GIT_COMMON_DIR/hooks" "$CGW_DIR"
+  for helper in lib.sh referenced-files.sh codex-events.py codex-limits.py review-pr; do
+    cp "$SRC_DIR/hooks/cgw/$helper" "$CGW_DIR/$helper"
+  done
+  chmod +x "$CGW_DIR/referenced-files.sh" "$CGW_DIR/codex-events.py" "$CGW_DIR/codex-limits.py" "$CGW_DIR/review-pr"
+  echo "  installed .git/hooks/cgw/ (lib.sh, referenced-files.sh, codex-events.py, codex-limits.py, review-pr)"
   if [ -f "$HOOK" ]; then
     cp "$HOOK" "$HOOK.bak"
     echo "  backed up existing pre-commit hook -> pre-commit.bak"
@@ -196,13 +225,15 @@ else
     if [ -f "$CC_SETTINGS" ]; then
       cp "$CC_SETTINGS" "$CC_SETTINGS.bak"
       # Idempotent: drop any prior ExitPlanMode entry pointing at our command,
-      # then append a fresh one — re-running never duplicates the hook.
+      # then append a fresh one — re-running never duplicates the hook, and an
+      # older entry's 60 s timeout becomes 300 s. (Claude Code lets a hook that
+      # times out pass the plan, so the hook's own 270 s budget must finish first.)
       if jq --arg cmd "$CC_CMD" '
             .hooks //= {} | .hooks.PreToolUse //= [] |
             .hooks.PreToolUse |= map(select(
               ((.matcher == "ExitPlanMode") and (any((.hooks // [])[]; .command == $cmd))) | not
             )) |
-            .hooks.PreToolUse += [ { matcher: "ExitPlanMode", hooks: [ { type: "command", command: $cmd, timeout: 60 } ] } ]
+            .hooks.PreToolUse += [ { matcher: "ExitPlanMode", hooks: [ { type: "command", command: $cmd, timeout: 300 } ] } ]
           ' "$CC_SETTINGS" > "$tmp"; then
         mv "$tmp" "$CC_SETTINGS"
         echo "  updated .claude/settings.local.json (backup: .claude/settings.local.json.bak)"
@@ -212,13 +243,13 @@ else
       fi
     else
       jq -n --arg cmd "$CC_CMD" '
-        { hooks: { PreToolUse: [ { matcher: "ExitPlanMode", hooks: [ { type: "command", command: $cmd, timeout: 60 } ] } ] } }
+        { hooks: { PreToolUse: [ { matcher: "ExitPlanMode", hooks: [ { type: "command", command: $cmd, timeout: 300 } ] } ] } }
       ' > "$tmp" && mv "$tmp" "$CC_SETTINGS"
       echo "  created .claude/settings.local.json"
     fi
   else
     echo "  ⚠ 'jq' not found — cannot safely merge .claude/settings.local.json. Add this manually:"
-    echo '      {"hooks":{"PreToolUse":[{"matcher":"ExitPlanMode","hooks":[{"type":"command","command":"$CLAUDE_PROJECT_DIR/.claude/hooks/plan-review","timeout":60}]}]}}'
+    echo '      {"hooks":{"PreToolUse":[{"matcher":"ExitPlanMode","hooks":[{"type":"command","command":"$CLAUDE_PROJECT_DIR/.claude/hooks/plan-review","timeout":300}]}]}}'
   fi
 fi
 
@@ -264,7 +295,8 @@ else
 fi
 
 # 5) scratch dir (under .git, so it's never committed)
-[ "$DRY_RUN" != 1 ] && mkdir -p "$ROOT/.git/claude-gemini-workflow"
+# (the per-worktree git dir: in a linked worktree .git is a file, not a directory)
+[ "$DRY_RUN" != 1 ] && mkdir -p "$(git rev-parse --absolute-git-dir)/claude-gemini-workflow"
 
 # 6) ignore local-only install artifacts (idempotent, marker-guarded)
 #    Skipped when the kit is installed into its OWN repo (dogfooding): there the
@@ -301,13 +333,39 @@ fi
 #    checked — no script here invokes it; it's how you DRIVE the workflow (the
 #    planner), not a runtime dependency of the gate.
 REVIEWER_CMD="gemini"
-[ -f "$CONF" ] && REVIEWER_CMD="$( . "$CONF" >/dev/null 2>&1; printf '%s' "${REVIEWER_CMD:-gemini}" )"
+REVIEWER_CHAIN=""
+if [ -f "$CONF" ]; then
+  REVIEWER_CMD="$( . "$CONF" >/dev/null 2>&1; printf '%s' "${REVIEWER_CMD:-gemini}" )"
+  REVIEWER_CHAIN="$( . "$CONF" >/dev/null 2>&1; printf '%s' "${REVIEWER_CHAIN:-}" )"
+fi
 
 echo ""
+# Codex is an explicit opt-in (REVIEWER_CHAIN="codex gemini" in the conf). When
+# it is on, check what it needs; it never blocks the install, but the first
+# commit will block with the same message until it is fixed.
+case " $REVIEWER_CHAIN " in
+  *" codex "*)
+    echo "  Codex is opted in (REVIEWER_CHAIN=\"$REVIEWER_CHAIN\"):"
+    if command -v python3 >/dev/null 2>&1; then echo "    ✓ python3 found"; else echo "    ⚠ python3 NOT found: the Codex reviewer needs it. Commits will be blocked until it is installed."; fi
+    if command -v codex >/dev/null 2>&1 && CODEX_VERSION="$(codex --version 2>/dev/null)"; then
+      echo "    ✓ codex found ($CODEX_VERSION)"
+      if codex login status 2>&1 | grep -qi 'chatgpt'; then
+        echo "    ✓ codex is signed in with ChatGPT"
+      else
+        echo "    ⚠ codex is not signed in with ChatGPT. Run: codex login   (commits block until you do)"
+      fi
+    else
+      echo "    ⚠ codex NOT found. Install: npm install -g @openai/codex   then: codex login"
+    fi
+    # Gemini is still needed: it is the fallback at the Codex limit, the PR
+    # reviewer and the plan reviewer.
+    REVIEWER_CMD="gemini"
+    ;;
+esac
 if command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
   echo "  ✓ reviewer '$REVIEWER_CMD' found on PATH"
 else
-  echo "  ⚠ reviewer '$REVIEWER_CMD' NOT found on PATH — the commit gate will skip review until it's installed."
+  echo "  ⚠ reviewer '$REVIEWER_CMD' NOT found on PATH — the commit gate BLOCKS commits until it's installed."
   if [ "$REVIEWER_CMD" = "gemini" ]; then
     if ! command -v npm >/dev/null 2>&1; then
       echo "    To install: first install Node.js (https://nodejs.org), then run:"
@@ -347,8 +405,12 @@ echo "  - Edit .claude-gemini-workflow.conf to set the reviewer CLI / model / mo
 echo "  - Authenticate the reviewer CLI on this machine (e.g. run 'gemini' once and sign in)."
 echo "  - Gemini must TRUST this folder or reviews silently no-op. The seeded config exports"
 echo "    GEMINI_CLI_TRUST_WORKSPACE=true to handle this; or run 'gemini' here once to trust it."
-echo "  - The commit review runs on 'git commit'. Bypass only when you explicitly want to:"
-echo "    git commit --no-verify"
+echo "  - The commit review runs on 'git commit'. --no-verify only when you decide so for"
+echo "    a specific commit."
+echo "  - Codex is OFF unless you opt in: uncomment REVIEWER_CHAIN=\"codex gemini\" in"
+echo "    .claude-gemini-workflow.conf, then: npm install -g @openai/codex && codex login"
+echo "  - Before merging a branch, review the whole PR:"
+echo "    bash \"\$(git rev-parse --git-common-dir)/hooks/cgw/review-pr\""
 if [ "$ARBITER_CREATED" = 1 ]; then
   echo "  - IMPORTANT: edit .claude/agents/gate-arbiter.md and fill in the UNDISMISSABLE CONCERNS"
   echo "    section with THIS repo's critical domains (data integrity, auth, money, migrations,"

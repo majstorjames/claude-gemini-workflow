@@ -2,44 +2,64 @@
 #
 # claude-gemini-workflow plan-review gate (Claude Code hook)
 # ---------------------------------------------------------
-# The commit-gate's sibling: where hooks/pre-commit reviews the STAGED DIFF at
-# `git commit`, this reviews the PLAN Claude submits via the ExitPlanMode tool.
-# It is registered as a Claude Code PreToolUse hook (matcher: ExitPlanMode) in
-# .claude/settings.json by install.sh.
+# The commit gate's sibling: this reviews the PLAN Claude submits through the
+# ExitPlanMode tool. Registered by install.sh as a PreToolUse hook (matcher
+# ExitPlanMode) with "timeout": 300 in .claude/settings.local.json.
 #
-# Claude Code invokes this with the hook payload as JSON on stdin. We pull the
-# plan text out, run the reviewer CLI (default `gemini`) over it, and:
-#   * PLAN_REVIEW_MODE=block + STATUS: REJECTED -> exit 2, printing the reviewer's
-#     feedback on stderr. For a PreToolUse hook, a non-zero (2) exit BLOCKS the
-#     tool call and feeds stderr back to Claude, so it revises the plan before the
-#     user ever sees it. (JSON-on-stdout with hookSpecificOutput.permissionDecision
-#     "deny" is the documented alternative; exit 2 + stderr is used here because
-#     it needs no JSON assembly and reliably surfaces the reason to Claude.)
-#   * warn mode, APPROVED, or any ambiguous/error case -> exit 0 (allow), printing
-#     the review for the user. Like the commit gate, this FAILS OPEN but LOUDLY:
-#     an unreviewed plan must never masquerade as a real pass.
+#   * APPROVED                      -> exit 0, verdict on stderr.
+#   * REJECTED, PLAN_REVIEW_MODE=block -> exit 2 with the feedback on stderr:
+#                                      Claude Code blocks the call and hands the
+#                                      feedback to Claude, which revises the plan.
+#   * REJECTED, warn mode            -> exit 0 with the feedback.
+#   * timeout, error, unclear reply  -> retried ONCE inside this run. If it still
+#                                      fails: NOT REVIEWED (below).
+#   * missing reviewer / jq / plan   -> NOT REVIEWED straight away.
 #
-# Bypass: set PLAN_REVIEW_MODE=warn in .claude-gemini-workflow.conf, or remove the
-# hook entry from .claude/settings.json.
+# NOT REVIEWED never blocks and never passes silently. The user is shown the plan
+# with "NOT REVIEWED" at the top and asked to approve it knowingly:
+#   - Before reviewing, the hook writes a NOT REVIEWED banner into the plan file
+#     (tool_input.planFilePath). Claude Code re-reads that file after hooks run,
+#     so even if Claude Code cancels this hook at its timeout, the banner stays.
+#     On APPROVED or REJECTED the file is restored byte for byte.
+#   - On a final failure it prints PreToolUse JSON: permissionDecision "ask"
+#     (the user is prompted even in modes that would approve automatically), the
+#     reason, a systemMessage, and updatedInput with the banner on the plan for
+#     payloads that carry no plan file.
+# No state is kept between runs.
 #
-# NOTE: all human-readable output goes to stderr. For a hook, stdout is a reserved
-# channel (structured JSON): never print prose there.
-set -euo pipefail
+# Human-readable output goes to stderr; stdout carries only the JSON.
+set -uo pipefail
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 # --- defaults (overridable by the repo-root config file) ---------------------
 REVIEWER_CMD="gemini"
-REVIEWER_MODEL=""       # empty -> use the reviewer CLI's own configured default
+REVIEWER_MODEL=""
 PLAN_REVIEW_MODE="block"
-
 CONF="$ROOT/.claude-gemini-workflow.conf"
+if [ ! -f "$CONF" ]; then
+  _common="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  [ -n "$_common" ] && CONF="$(cd "$_common/.." 2>/dev/null && pwd)/.claude-gemini-workflow.conf"
+fi
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
+# The plan gate stays on Gemini even when commits are reviewed by Codex: it needs
+# repo context, which Codex is deliberately denied.
+if [ -z "${PLAN_REVIEW_CMD:-}" ]; then
+  case " ${REVIEWER_CHAIN:-} " in
+    *" codex "*) PLAN_REVIEW_CMD="gemini" ;;
+    *) PLAN_REVIEW_CMD="$REVIEWER_CMD"; [ "$PLAN_REVIEW_CMD" = "codex" ] && PLAN_REVIEW_CMD="gemini" ;;
+  esac
+fi
+PLAN_MODEL="${GEMINI_MODEL:-$REVIEWER_MODEL}"
+PLAN_REVIEW_BUDGET_SECONDS="${PLAN_REVIEW_BUDGET_SECONDS:-270}"
+PLAN_REVIEW_ATTEMPT_SECONDS="${PLAN_REVIEW_ATTEMPT_SECONDS:-170}"
+# A retry needs at least PLAN_REVIEW_MIN_RETRY_SECONDS, and the hook keeps
+# PLAN_REVIEW_MARGIN_SECONDS spare so it exits before the budget runs out.
+PLAN_REVIEW_MIN_RETRY_SECONDS="${PLAN_REVIEW_MIN_RETRY_SECONDS:-30}"
+PLAN_REVIEW_MARGIN_SECONDS="${PLAN_REVIEW_MARGIN_SECONDS:-10}"
 
 # --- output helpers ----------------------------------------------------------
-# Color only when stderr is an interactive terminal; plain text otherwise so no
-# escape codes leak into the transcript Claude Code captures.
 if [ -t 2 ]; then
   C_GREEN=$'\033[32m'; C_RED=$'\033[31m'; C_YELLOW=$'\033[33m'
   C_BOLD=$'\033[1m';   C_RESET=$'\033[0m'
@@ -49,60 +69,91 @@ fi
 RULE="────────────────────────────────────────────"
 emit() { printf '%s\n' "$1" >&2; }
 
-# --- read the hook payload and extract the plan text -------------------------
+SCRATCH="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
+if [ -n "$SCRATCH" ] && mkdir -p "$SCRATCH/claude-gemini-workflow" 2>/dev/null; then
+  SCRATCH="$SCRATCH/claude-gemini-workflow"
+else
+  SCRATCH="$(mktemp -d)"
+fi
+
+PENDING_BANNER='> **NOT REVIEWED** — the Gemini plan review has not finished. If you can read this line, it did not complete.'
 PAYLOAD="$(cat)"
+HAVE_JQ=0; command -v jq >/dev/null 2>&1 && HAVE_JQ=1
+PLAN=""; PLAN_FILE=""
+BANNER_WRITTEN=0
+ORIG_COPY="$SCRATCH/plan-original.md"
+WRITTEN_COPY="$SCRATCH/plan-with-banner.md"
 
-# The exact ExitPlanMode payload schema isn't formally documented, so probe the
-# known/candidate field paths for the plan markdown. If jq is missing or none of
-# the paths yield text, fail OPEN (allow) with a loud note rather than blocking a
-# plan we couldn't read.
-PLAN=""
-if command -v jq >/dev/null 2>&1; then
-  PLAN="$(printf '%s' "$PAYLOAD" | jq -r '
-    .tool_input.plan // .tool_input.plan_content // .tool_input.text // .plan // empty
-  ' 2>/dev/null || true)"
-fi
-
-if [ -z "$PLAN" ]; then
-  emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] plan-review: couldn't read the plan text from the hook payload, allowing.${C_RESET}"
-  if ! command -v jq >/dev/null 2>&1; then
-    emit "${C_YELLOW}      'jq' is not on PATH; it is required to parse the ExitPlanMode payload.${C_RESET}"
+# --- the plan file banner ------------------------------------------------------
+write_banner() {   # $1 = banner line; the file becomes banner + blank line + original
+  { printf '%s\n\n' "$1"; cat "$ORIG_COPY"; } > "$WRITTEN_COPY" && cp "$WRITTEN_COPY" "$PLAN_FILE"
+}
+restore_plan_file() {
+  [ "$BANNER_WRITTEN" = 1 ] || return 0
+  if cmp -s "$PLAN_FILE" "$WRITTEN_COPY"; then
+    cp "$ORIG_COPY" "$PLAN_FILE"
+  else
+    # Someone changed the file meanwhile: leave their edit, drop only our banner.
+    emit "${C_YELLOW}[cgw] The plan file changed during the review; removing only the NOT REVIEWED banner.${C_RESET}"
+    perl -0pi -e 's/\A> \*\*NOT REVIEWED\*\*[^\n]*\n\n?//' "$PLAN_FILE" 2>/dev/null || true
   fi
-  emit ""
-  exit 0
-fi
-
-# --- graceful degradation if the reviewer isn't installed --------------------
-if ! command -v "$REVIEWER_CMD" >/dev/null 2>&1; then
-  emit "[cgw] reviewer '$REVIEWER_CMD' not found on PATH, skipping plan review."
-  exit 0
-fi
-
-# --- neutralise at-expansion ------------------------------------------------
-# The reviewer CLI expands @-prefixed tokens into file paths BEFORE the model
-# sees the prompt, so a diff containing `@media`, `@/lib/thing` or `@scope/pkg`
-# arrives corrupted and the review is of text that was never written.
-#
-# Observed, by asking the CLI to echo a line back verbatim:
-#   [^@\s]                   ->  [^ @docs/toolchain-decisions.md]
-#   @media (min-width: 768px) ->  @apps/web/src/collections/Media.ts (min-width: 768px)
-#
-# The reviewer then reports, honestly and confidently, that the regex and the
-# CSS are broken. Both were fine. It also explains reviews that hang: an
-# expanded token can pull whole files into the prompt.
-#
-# A word joiner after each @ stops the token matching and is invisible to the
-# model, which still reads @media as @media. Verified with the same echo-back.
-neutralise_at() {
-  perl -CSD -pe 's/@/@\x{2060}/g'
+  BANNER_WRITTEN=0
 }
 
-# --- build the review prompt -------------------------------------------------
-# Assembled into a file (not a shell var) so large plans never hit argv limits
-# and no quoting in GEMINI.md / the plan can break the script.
-SCRATCH="$ROOT/.git/claude-gemini-workflow"
-mkdir -p "$SCRATCH" 2>/dev/null || SCRATCH="$(mktemp -d)"
+# --- NOT REVIEWED: ask the user, never block, never pass silently -------------
+not_reviewed() {
+  local cause="$1" banner
+  banner="> **NOT REVIEWED** — the Gemini plan review failed (${cause}). Approving this plan means approving it unreviewed."
+  emit ""
+  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD} ⚠ PLAN NOT REVIEWED: ${cause}${C_RESET}"
+  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
+  emit "${C_YELLOW}[cgw] The plan is shown to the user marked NOT REVIEWED; they decide.${C_RESET}"
+  emit ""
+  if [ "$HAVE_JQ" != 1 ]; then
+    # Without jq no JSON can be built from the payload safely: a fixed string.
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"NOT REVIEWED: jq is not installed, so the plan review could not run."},"systemMessage":"NOT REVIEWED: jq is not installed, so the plan review could not run. Read the plan knowing it was not reviewed."}'
+    exit 0
+  fi
+  if [ "$BANNER_WRITTEN" = 1 ]; then write_banner "$banner"; fi
+  printf '%s' "$PAYLOAD" | jq -c --arg banner "$banner" --arg plan "$PLAN" --arg cause "$cause" '
+    (.tool_input // {}) as $in
+    | {hookSpecificOutput: {
+         hookEventName: "PreToolUse",
+         permissionDecision: "ask",
+         permissionDecisionReason: ("NOT REVIEWED: " + $cause),
+         updatedInput: ($in | .plan = ($banner + "\n\n" + ((.plan // "") | if . == "" then $plan else . end)))},
+       systemMessage: ("NOT REVIEWED: the plan review failed (" + $cause + "). Read the plan knowing it was not reviewed.")}
+  ' 2>/dev/null || printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"NOT REVIEWED: the hook payload could not be read."},"systemMessage":"NOT REVIEWED: the hook payload could not be read."}'
+  exit 0
+}
+
+[ "$HAVE_JQ" = 1 ] || not_reviewed "jq is not installed"
+
+# --- read the plan -------------------------------------------------------------
+PLAN="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.plan // .tool_input.plan_content // .tool_input.text // .plan // empty' 2>/dev/null || true)"
+PLAN_FILE="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.planFilePath // empty' 2>/dev/null || true)"
+if [ -z "$PLAN" ] && [ -n "$PLAN_FILE" ] && [ -r "$PLAN_FILE" ]; then
+  PLAN="$(cat "$PLAN_FILE")"
+fi
+[ -n "$PLAN" ] || not_reviewed "could not read the plan text from the hook payload"
+
+# Banner first, so a hook cancelled by Claude Code still leaves NOT REVIEWED on top.
+if [ -n "$PLAN_FILE" ] && [ -f "$PLAN_FILE" ] && [ -w "$PLAN_FILE" ]; then
+  if cp "$PLAN_FILE" "$ORIG_COPY" 2>/dev/null && write_banner "$PENDING_BANNER"; then
+    BANNER_WRITTEN=1
+  fi
+fi
+
+command -v "$PLAN_REVIEW_CMD" >/dev/null 2>&1 || not_reviewed "reviewer '$PLAN_REVIEW_CMD' is not on PATH"
+TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+[ -n "$TIMEOUT_BIN" ] || not_reviewed "no timeout or gtimeout on PATH"
+
+# --- neutralise at-expansion ------------------------------------------------
+# The reviewer CLI expands @-prefixed tokens into file paths before the model
+# sees the prompt. A word joiner after each @ stops that and is invisible.
+neutralise_at() { perl -CSD -pe 's/@/@\x{2060}/g'; }
+
 PROMPT_FILE="$SCRATCH/plan-prompt.txt"
 {
   printf '%s\n' "You are the INDEPENDENT plan reviewer for this repository -- a second, skeptical pass over an implementation plan BEFORE any code is written. Unlike the commit gate, you HAVE whole-repo context: verify the plan against the ACTUAL codebase (read/grep/glob) rather than trusting the plan's own description. Prioritize what the plan's author is structurally blind to:"
@@ -111,113 +162,87 @@ PROMPT_FILE="$SCRATCH/plan-prompt.txt"
   printf '%s\n' "  - Integration & contracts: API/schema/migration/backward-compat with the rest of the repo."
   printf '%s\n' "  - Simplicity: is there a materially simpler approach that meets the same requirement?"
   printf '%s\n' "Correctness & security stay in scope, but don't stop there."
-  printf '%s\n' ""
+  printf '\n'
   printf '%s\n' "Respond with EXACTLY one of these on the FIRST line:"
   printf '%s\n' "  STATUS: APPROVED"
   printf '%s\n' "  STATUS: REJECTED"
-  printf '%s\n' "After the STATUS line, ALWAYS list -- as separate bulleted lines each starting with '- ' -- the specific things you verified against the codebase (files, functions, contracts, assumptions); give 2-5 bullets. This proves you engaged, and applies to APPROVED as much as REJECTED. Never approve without listing what you verified."
+  printf '%s\n' "After the STATUS line, ALWAYS list -- as separate bulleted lines each starting with '- ' -- the specific things you verified against the codebase (files, functions, contracts, assumptions); give 2-5 bullets. Never approve without listing what you verified."
   printf '%s\n' "If REJECTED, each bullet should name the problem and end with a concise, actionable, file-anchored fix. Reject only for material issues (architecture/fit, missing requirements or edge cases, broken integration/contracts, correctness/security, or a much simpler alternative) -- never for style nitpicks or wording."
-  printf '%s\n' ""
+  printf '\n'
   printf '%s\n' "=== PROJECT STANDARDS (GEMINI.md) ==="
   if [ -f "$ROOT/GEMINI.md" ]; then neutralise_at < "$ROOT/GEMINI.md"; else printf '%s\n' "<none provided>"; fi
-  printf '%s\n' ""
+  printf '\n'
   printf '%s\n' "=== PLAN UNDER REVIEW ==="
   printf '%s\n' "$PLAN" | neutralise_at
 } > "$PROMPT_FILE"
 
-# Only pass -m when a model is pinned; otherwise let the CLI use its own default.
 MODEL_ARGS=()
-[ -n "$REVIEWER_MODEL" ] && MODEL_ARGS=(-m "$REVIEWER_MODEL")
+[ -n "$PLAN_MODEL" ] && MODEL_ARGS=(-m "$PLAN_MODEL")
 
-if [ -n "$REVIEWER_MODEL" ]; then
-  emit "[cgw] Reviewing plan with $REVIEWER_CMD ($REVIEWER_MODEL)..."
-else
-  emit "[cgw] Reviewing plan with $REVIEWER_CMD (CLI default model)..."
-fi
+render() {   # $1 = color, $2 = mark, $3 = output file
+  local detail line clean
+  detail="$(grep -viE '^[[:space:]]*STATUS:' "$3" | grep -v '^[[:space:]]*$' || true)"
+  [ -n "$detail" ] || { emit "$1 $2${C_RESET} (no detail provided)"; return 0; }
+  printf '%s\n' "$detail" | while IFS= read -r line; do
+    clean="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//')"
+    emit "$1 $2${C_RESET} ${clean}"
+  done
+}
 
-# Feed the prompt via stdin (robust for large plans vs. argv length limits).
-# Capture stdout (the verdict) and stderr SEPARATELY: reviewer CLIs print
-# incidental diagnostics to stderr (e.g. "Ripgrep is not available...") that must
-# not pollute the parsed verdict bullets. stderr is surfaced only on failure.
-# If the reviewer invocation itself errors, fail open (allow) but say so LOUDLY.
-# Guarded array expansion: safe when MODEL_ARGS is empty under `set -u` on bash 3.2 (macOS).
+# --- review, retrying once ------------------------------------------------------
+START="$SECONDS"
+OUT_FILE="$SCRATCH/plan-review.out"
 ERR_FILE="$SCRATCH/plan-review.err"
-if ! REVIEW_OUTPUT="$("$REVIEWER_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} < "$PROMPT_FILE" 2>"$ERR_FILE")"; then
-  emit ""
-  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD} ⚠ PLAN REVIEW DID NOT RUN, plan allowed (UNREVIEWED)${C_RESET}"
-  emit "${C_YELLOW}${C_BOLD}${RULE}${C_RESET}"
-  [ -n "$REVIEW_OUTPUT" ] && emit "$REVIEW_OUTPUT"
-  ERR_TEXT="$(cat "$ERR_FILE" 2>/dev/null || true)"
-  emit "$ERR_TEXT"
-  emit ""
-  # Point at the ACTUAL cause. The workspace-trust hint is the fallback, not the
-  # default guess: in practice an auth failure is just as common and reads nothing
-  # like a trust problem.
-  if printf '%s' "$ERR_TEXT" | grep -qiE 'API_KEY_INVALID|API key not valid'; then
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. The reviewer's API"
-    emit "      key was rejected. Check the GEMINI_API_KEY environment variable. (Keys with the newer"
-    emit "      'AQ.' prefix are valid; a freshly created key can take a few minutes to propagate.)${C_RESET}"
-  elif printf '%s' "$ERR_TEXT" | grep -qiE 'UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED'; then
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. The reviewer is not"
-    emit "      authenticated or is sending a stale credential. Re-run the reviewer CLI interactively"
-    emit "      and re-select the auth method.${C_RESET}"
+CAUSE=""
+attempt=0
+while [ "$attempt" -lt 2 ]; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" = 1 ]; then
+    # Leave room for a retry: attempt 1 gets at most budget - min retry - margin.
+    SECS="$PLAN_REVIEW_ATTEMPT_SECONDS"
+    CAP=$((PLAN_REVIEW_BUDGET_SECONDS - PLAN_REVIEW_MIN_RETRY_SECONDS - PLAN_REVIEW_MARGIN_SECONDS))
+    [ "$SECS" -gt "$CAP" ] && SECS="$CAP"
+    [ "$SECS" -lt 1 ] && SECS=1
   else
-    emit "${C_YELLOW}[cgw] The reviewer CLI errored, so this plan was NOT reviewed. Common cause: Gemini"
-    emit "      needs to trust this folder. Add 'export GEMINI_CLI_TRUST_WORKSPACE=true' to"
-    emit "      .claude-gemini-workflow.conf, or run 'gemini' here once to trust it.${C_RESET}"
+    SECS=$((PLAN_REVIEW_BUDGET_SECONDS - (SECONDS - START) - PLAN_REVIEW_MARGIN_SECONDS))
+    if [ "$SECS" -lt "$PLAN_REVIEW_MIN_RETRY_SECONDS" ]; then CAUSE="$CAUSE; no time left to retry"; break; fi
+    emit "${C_YELLOW}[cgw] Plan review attempt 1 failed (${CAUSE}); retrying once...${C_RESET}"
   fi
-  emit ""
-  exit 0
-fi
-
-# --- render the verdict ------------------------------------------------------
-# Everything the reviewer said except the STATUS line, blank lines dropped.
-DETAIL="$(printf '%s\n' "$REVIEW_OUTPUT" | grep -viE '^[[:space:]]*STATUS:' | grep -v '^[[:space:]]*$' || true)"
-
-# --- gate --------------------------------------------------------------------
-if printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*REJECTED'; then
-  emit ""
-  emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_RED}${C_BOLD} ✗ PLAN REVIEW FAILED, issues found${C_RESET}"
-  emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
-  if [ -n "$DETAIL" ]; then
-    printf '%s\n' "$DETAIL" | while IFS= read -r line; do
-      clean="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//')"
-      emit "${C_RED} ✗${C_RESET} ${clean}"
-    done
-  else
-    emit "${C_RED} ✗${C_RESET} (no detail provided)"
+  emit "[cgw] Reviewing plan with $PLAN_REVIEW_CMD (${PLAN_MODEL:-CLI default model}), attempt $attempt..."
+  rc=0
+  "$TIMEOUT_BIN" -k 5 "$SECS" "$PLAN_REVIEW_CMD" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    < "$PROMPT_FILE" > "$OUT_FILE" 2> "$ERR_FILE" || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then CAUSE="timed out after ${SECS}s"; continue; fi
+  if [ "$rc" -ne 0 ]; then
+    CAUSE="reviewer exited $rc: $(grep -v '^[[:space:]]*$' "$ERR_FILE" 2>/dev/null | tail -1 | cut -c1-160)"
+    continue
   fi
-  emit ""
-  if [ "$PLAN_REVIEW_MODE" = "block" ]; then
-    emit "${C_RED}[cgw] Plan blocked. Address the issues above and revise the plan, then resubmit.${C_RESET}"
-    # Exit 2 => PreToolUse hook blocks the ExitPlanMode call; stderr is fed back to Claude.
-    exit 2
-  else
+  if grep -qiE 'STATUS:[[:space:]]*REJECTED' "$OUT_FILE"; then
+    restore_plan_file
+    emit ""
+    emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
+    emit "${C_RED}${C_BOLD} ✗ PLAN REVIEW FAILED, issues found${C_RESET}"
+    emit "${C_RED}${C_BOLD}${RULE}${C_RESET}"
+    render "$C_RED" "✗" "$OUT_FILE"
+    emit ""
+    if [ "$PLAN_REVIEW_MODE" = "block" ]; then
+      emit "${C_RED}[cgw] Plan blocked. Address the issues above and revise the plan, then resubmit.${C_RESET}"
+      exit 2
+    fi
     emit "${C_YELLOW}[cgw] warn mode, plan NOT blocked, but address the issues above.${C_RESET}"
     exit 0
   fi
-elif printf '%s' "$REVIEW_OUTPUT" | grep -qiE 'STATUS:[[:space:]]*APPROVED'; then
-  emit ""
-  emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
-  emit "${C_GREEN}${C_BOLD} ✓ PLAN REVIEW PASSED${C_RESET}"
-  emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
-  if [ -n "$DETAIL" ]; then
-    printf '%s\n' "$DETAIL" | while IFS= read -r line; do
-      clean="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//')"
-      emit "${C_GREEN} ✓${C_RESET} ${clean}"
-    done
-  else
-    emit "${C_GREEN} ✓${C_RESET} (no detail provided)"
+  if grep -qiE 'STATUS:[[:space:]]*APPROVED' "$OUT_FILE"; then
+    restore_plan_file
+    emit ""
+    emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
+    emit "${C_GREEN}${C_BOLD} ✓ PLAN REVIEW PASSED${C_RESET}"
+    emit "${C_GREEN}${C_BOLD}${RULE}${C_RESET}"
+    render "$C_GREEN" "✓" "$OUT_FILE"
+    emit ""
+    exit 0
   fi
-  emit ""
-  exit 0
-else
-  # Unrecognized / malformed verdict: fail open but make it visible.
-  emit ""
-  emit "${C_YELLOW}${C_BOLD} ⚠ [cgw] Plan review returned no clear STATUS, allowing plan.${C_RESET}"
-  emit "$REVIEW_OUTPUT"
-  emit ""
-  exit 0
-fi
+  CAUSE="the reply had no clear STATUS"
+done
+
+not_reviewed "${CAUSE:-unknown failure} (after $attempt attempt(s))"
