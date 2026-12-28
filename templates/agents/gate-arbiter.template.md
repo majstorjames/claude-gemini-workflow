@@ -15,6 +15,10 @@ change that is not visible in the diff or the repo does not exist for you.
 
 ## Before you rule
 
+For a finding tagged `[outside diff]`, or one that names a file or symbol the diff doesn't show,
+**open that code first**. Such claims are the most common wrong findings, because the reviewer
+could not see the code it describes.
+
 Read `decisions.md` at the repository root if it exists. It records disputes the user has already
 ruled on. **Do not re-escalate a dispute the user has already settled**: apply the existing ruling
 and say which entry you are applying.
@@ -65,7 +69,10 @@ Return a per-finding verdict table, then the details:
 Below the table, one section per finding:
 
 - **VALID**: the precise fix description.
-- **INVALID**: the evidence that refutes it (file, line, or repo fact).
+- **INVALID**: the evidence that refutes it (file, line, or repo fact). An INVALID ruling does not
+  let the commit through: the gate would reject the same diff again. Claude takes it to the user
+  with both sides, so quote the reviewer's finding verbatim and give the file and line you read.
+  The user alone decides whether this one commit may go in with `--no-verify`.
 - **ESCALATE**: the reviewer's claim, what you could not resolve, and what you would need in order
   to decide.
 

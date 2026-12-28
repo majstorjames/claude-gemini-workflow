@@ -1,6 +1,8 @@
 <!-- claude-gemini-workflow:start -->
 # Collaborative Workflow with Claude
-You work alongside Claude as a "suggest and double-check" team.
+You work alongside Claude as a "suggest and double-check" team. You review Claude's plans and,
+before merge, each PR's whole diff. Commits are reviewed by you or, when the repo opts in, by
+Codex, with you as the fallback; this file is the project standard for every reviewer.
 
 ## Your Role
 - **Independent reviewer, not a second author.** Your value is to catch what the author of a plan
@@ -30,12 +32,20 @@ commit gate below). Apply the same rubric: architecture/system fit, requirement 
 integration/contracts, and simpler alternatives.
 
 ## Commit Gate (pre-commit hook, you see ONLY the staged diff)
-Triggered during `git commit`. You have no whole-repo context here, so do **NOT** attempt
-architecture review, judge only what the diff itself shows:
+Triggered during `git commit`. You have no whole-repo context here and no tools, so do **NOT**
+attempt architecture review; judge only what the diff itself shows:
 - Correctness regressions introduced by this change.
 - Security issues in the changed lines.
 - Broken contracts (signatures, callers/callees, schemas) visible in the diff.
-- Changed behavior with no corresponding test.
+- **Missing tests, only in a sensitive area:** sign-in and sign-up, permissions and tenancy,
+  payments and seats, usage limits, saved data and migrations, account export and deletion,
+  recordings, scoring. For any other untested change, add a bullet starting `- NOTE:` and do not
+  reject for it.
+
+Files listed under `FILES DELETED BY THIS CHANGE` no longer exist; code and tests that expect
+them gone are consistent with the change. Start every finding with `[in diff]` (the claim rests
+only on lines you were shown) or `[outside diff]` (it depends on code you cannot see). The author
+checks `[outside diff]` claims before changing anything, so be honest about which it is.
 
 Put `STATUS: APPROVED` or `STATUS: REJECTED` on the first line. After it, ALWAYS list, as
 separate bulleted lines each starting with `- `, the specific things you verified in the diff
@@ -44,4 +54,12 @@ REJECTED, so a pass is never a silent rubber stamp. If REJECTED, each bullet nam
 ends with a concise, actionable, file-anchored fix. Reject only for the above, never for style
 nitpicks. Findings may be adjudicated cold by an arbiter agent that did not write the code, so each
 finding must be specific and evidence-anchored enough to be judged without conversation context.
+
+## PR Review (before merge, the branch's whole diff)
+Claude runs this after a branch's last commit. Same contract and rubric as the commit gate, but
+over the whole change: look for what per-commit review misses, such as problems that only show
+across commits, contracts broken between files, and mistakes in documentation-only commits (which
+skip the commit review when Codex reviews commits). A large PR arrives in parts; each part lists
+every changed file. Don't reject a part for a test, caller or definition the list shows is
+elsewhere in the PR: add a `- NOTE:` instead.
 <!-- claude-gemini-workflow:end -->
